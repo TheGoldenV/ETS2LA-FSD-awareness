@@ -2,6 +2,12 @@
 
 A third-party plugin for ETS2LA (Euro Truck Simulator 2 Lane Assist). It adds awareness around ETS2LA's own driving: cross-traffic and collision braking, merge help, early turn signals, toll-booth guidance, map-lane keeping when the route is lost, a queue push, a steering limiter, and a wrong-side recovery. Each feature has its own switch in the plugin's options.
 
+![In the cab: the panels on the left, the green, purple and blue lines on the road](docs/in-game-1.jpg)
+
+![On a road with the route and lane lines drawn ahead](docs/in-game-2.jpg)
+
+The lines drawn on the road: **blue** is ETS2LA's planned route, **purple** is the game's GPS route, **green** is the map lane the plugin follows. The panels on the left show what each feature is doing and why.
+
 Status: experimental, tested by driving. Use at your own risk and keep your hands near the wheel.
 
 ## Build

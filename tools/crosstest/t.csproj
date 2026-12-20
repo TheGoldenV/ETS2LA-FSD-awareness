@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup><Compile Include="..\..\cross-traffic\Junction.cs;..\..\cross-traffic\Braking.cs;..\..\cross-traffic\Signs.cs;..\..\cross-traffic\Aeb.cs;..\..\cross-traffic\RoadHelp.cs;..\..\cross-traffic\LanePath.cs;..\..\cross-traffic\Calm.cs;..\..\cross-traffic\Toll.cs;..\..\cross-traffic\Capture.cs;..\..\cross-traffic\Recovery.cs;..\..\cross-traffic\LimitGuard.cs;..\..\cross-traffic\LaneKeep.cs;..\..\cross-traffic\RouteHold.cs;..\..\cross-traffic\TollGuide.cs;..\..\cross-traffic\QueuePush.cs;..\..\cross-traffic\WrongSide.cs;..\..\cross-traffic\SteerGuard.cs;..\..\fsd-awareness\Why.cs;..\..\blindspot-beeper\HoldLogic.cs;..\..\blindspot-beeper\TwoWayMath.cs" /></ItemGroup>
+</Project>

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- One plugin for ETS2LA: FSD Awareness. Every feature lives in the two folders beside this one. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NoWarn>CA1416</NoWarn>
+    <AssemblyName>FsdAwareness</AssemblyName>
+    <RootNamespace>FsdAwareness</RootNamespace>
+    <!-- Builds against the ETS2LA you already have installed. -->
+    <ETS2LADir>$(LOCALAPPDATA)\ETS2LA\current</ETS2LADir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\blindspot-beeper\*.cs;..\cross-traffic\*.cs" />
+    <EmbeddedResource Include="..\blindspot-beeper\overlay.js" LogicalName="BlindSpotBeeper.overlay.js" />
+    <Using Include="FsdAwareness" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="$(ETS2LADir)\ETS2LA.*.dll;$(ETS2LADir)\TruckLib*.dll;$(ETS2LADir)\SoundFlow.dll;$(ETS2LADir)\Hexa*.dll;$(ETS2LADir)\Libraries\tumppi066.pathlib\PathLib.dll">
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="$(ETS2LADir)\System.Drawing.Common.dll;$(ETS2LADir)\System.Drawing.Primitives.dll"><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

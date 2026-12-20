@@ -8,6 +8,12 @@ A third-party plugin for ETS2LA (Euro Truck Simulator 2 Lane Assist). It adds aw
 
 The lines drawn on the road: **blue** is ETS2LA's planned route, **purple** is the game's GPS route, **green** is the map lane the plugin follows. The panels on the left show what each feature is doing and why.
 
+Close-ups of the small panels (these are in-game ImGui windows, shown here enlarged):
+
+| Merge Helper, with the status of Queue push, the steering limiter and wrong-side recovery | Cross Traffic | FSD Awareness |
+|---|---|---|
+| ![Merge Helper panel](docs/panel-merge-helper.png) | ![Cross Traffic panel](docs/panel-cross-traffic.png) | ![FSD Awareness panel](docs/panel-fsd-awareness.png) |
+
 Status: experimental, tested by driving. Use at your own risk and keep your hands near the wheel.
 
 ## Build

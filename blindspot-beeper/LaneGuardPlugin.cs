@@ -78,9 +78,9 @@ public class LaneGuardPlugin : Feature
         float speed = Rig.Speed(data);
 
         Block(planned, rig[0], speed, Rig.Blinker(data));
+        if (!junction.Active && CancelUnsafe(planned, rig[0], speed, now)) return;
         junction.Step(planned, rig, speed, data, ChangeStart);
         if (junction.Active) return;
-        if (CancelUnsafe(planned, rig[0], speed, now)) return;
         Trace(planned, rig[0], speed, Rig.Blinker(data));
         // Go by where Pathfinding is actually going to move you: it also changes lanes with no
         // indicator, and can move more than one lane or not the way you indicate.
@@ -140,7 +140,7 @@ public class LaneGuardPlugin : Feature
                     cars.Add(new LaneCar(along, part.Size.Z, theirs));
             }
         }
-        return MergePlanner.Ahead(truck.Front, speed, cars);
+        return MergePlanner.Ahead(truck.Front, speed, cars) || ChangeMath.TooClose(truck.Front, speed, cars.Select(c => (c.Along, c.Length, c.Speed)));
     }
 
     // Where Pathfinding is about to move you, if it will within a few seconds. Side 0 if not.
@@ -276,6 +276,24 @@ public class LaneGuardPlugin : Feature
         {
             PlannedItem? item = planned.PlannedPath.FirstOrDefault();
             if (item == null || item.targetLaneIndex == 0 || item.prefabPath != null) return false;
+            // 21 Dec 22:37:37: Pathfinding called the oncoming lane its lane 1 and moved into it at 54 km/h. Checked before
+            // anything else, a junction ahead included.
+            int into = Geometry.Change(item.laneIndex, item.targetLaneIndex, (int)item.direction).Side;
+            if (!Rig.PassingOpposite && (into < 0 && Rig.OncomingLeft || into > 0 && Rig.OncomingRight)
+                && !(ChangeStart?.GetValue(item) is float from && !float.IsNaN(from)
+                     && MathF.Abs(item.GetFactorFor(truck.Origin) - from) * item.GetLength() > 25f))
+            {
+                PlanRepair.StayInLane(item, true);
+                changing = false;
+                Release(false);
+                if (now - cancelledAt > 5)
+                {
+                    Rig.Report($"Lane guard: cancelled a lane change {(into < 0 ? "left" : "right")}: oncoming traffic was in that lane a moment ago");
+                    Say("Lane change cancelled", "That lane has oncoming traffic");
+                }
+                cancelledAt = now;
+                return true;
+            }
             // Leading into a junction that starts in the new lane, the change is wanted there:
             // cancelling only brings it back later and shorter. One into the old lane still goes.
             if (planned.PlannedPath.Count > 1 && planned.PlannedPath[1].prefabPath is not null
@@ -300,6 +318,7 @@ public class LaneGuardPlugin : Feature
             if (!tooShort && !jumps) return false;
 
             item.targetLaneIndex = 0; // Pathfinding then cancels the indicator itself
+            if (tooShort) PlanRepair.StayInLane(item);     // and the route goes on from this lane
             changing = false;          // cancelled is not made
             Release(false);
             if (now - cancelledAt > 5)
@@ -338,7 +357,7 @@ public class LaneGuardPlugin : Feature
         if (heldSince < 0) return;
         foreach (var item in held)
         {
-            if (!restore) item.targetLaneIndex = 0; // drop the change, Pathfinding cancels the indicator
+            if (!restore) PlanRepair.StayInLane(item, true); // drop the change, Pathfinding cancels the indicator
             item.allowedToLaneChange = true;
         }
         Rig.Report(restore ? "Lane guard: lane clear, change let through" : "Lane guard: gave up, staying in lane");

@@ -8,6 +8,10 @@ namespace BlindSpotBeeper;
 /// </summary>
 public readonly record struct Unit(Vector3 Origin, float Heading, float Front, float Rear)
 {
+    /// <summary>Metres ahead of the origin: the hitch (its own towards what pulls it; a truck's for the trailer), and the fixed axles' middle.</summary>
+    public float Hook { get; init; }
+    public float Axle { get; init; }
+
     /// <summary>
     ///  World position to (metres forward, metres right) of this unit.
     ///  SCS heading: 0..1, 0 = north (-Z), 0.25 = west (-X).
@@ -108,12 +112,16 @@ public static class Geometry
     private const float TrailerRearOverhang = 2.5f;
 
     /// <summary>Wheel positions are local to the unit, with -Z pointing forward.</summary>
-    public static Unit Truck(Vector3 origin, float heading, IEnumerable<Vector3> wheels)
+    public static Unit Truck(Vector3 origin, float heading, IEnumerable<Vector3> wheels, float hook = 0f)
     {
         var along = wheels.Select(w => -w.Z).ToArray();
         return new Unit(origin, heading,
             along.Max() + TruckFrontOverhang,
-            along.Min() - TruckRearOverhang);
+            along.Min() - TruckRearOverhang)
+        {
+            Hook = hook,
+            Axle = along.Where(a => a < along.Max() - 2f).DefaultIfEmpty(along.Min()).Average(),
+        };
     }
 
     public static Unit Trailer(Vector3 origin, float heading, Vector3 hook, IEnumerable<Vector3> wheels)
@@ -121,7 +129,7 @@ public static class Geometry
         var along = wheels.Select(w => -w.Z).ToArray();
         return new Unit(origin, heading,
             Math.Max(-hook.Z, along.Max()) + TrailerFrontOverhang,
-            along.Min() - TrailerRearOverhang);
+            along.Min() - TrailerRearOverhang) { Hook = -hook.Z, Axle = along.Average() };
     }
 
     /// <summary>

@@ -3,7 +3,9 @@ namespace CrossTraffic;
 /// <summary>What the limiter sees this tick. Offset 99: no lane under you.</summary>
 public readonly record struct GuardView(
     double Now, bool Enabled, bool Allowed, bool Busy, bool YouAct, float Speed, float GameSteer, float? Gain,
-    float Offset, float Heading, float Bend);
+    float Offset, float Heading, float Bend,
+    float? Demand = null,      // what lane assist itself asks for, seen also while this holds the wheel; null = it asks nothing
+    bool Alone = false);       // nobody steers and lane keep has no lane to follow: hold it straight, slow down
 
 /// <summary>Steer null: send nothing. Pedal above 0 brakes.</summary>
 public readonly record struct GuardOut(float? Steer, float Pedal, string? Panel, string? Note, bool Owns);
@@ -13,8 +15,10 @@ public readonly record struct GuardOut(float? Steer, float Pedal, string? Panel,
 ///  straight to full lock in 0.4 s (turn rate 0.06 to 0.79 rad/s): the truck spun and was wrecked. Nothing a
 ///  truck at speed should ever be asked to do. This watches the wheel the game shows; when the steering asks
 ///  for far more sideways force than a road needs it takes the wheel (above lane assist), holds the lane the
-///  map shows, or the last calm steering, limited to what the truck can take, and brakes down to a speed
-///  where the turn ETS2LA wants is a turn. Lets go once slow, when you steer, or after 10 s.
+///  map shows, or the last calm steering, limited to what the truck can take. Lets go as soon as what ETS2LA
+///  asks for is sane again, when you steer, or once slow. Only when the demand lasts does it slow down, gently.
+///  (20 Dec: 7 trips, most of them a jerk of 0.2 s as a new route or lane change came in. It braked 0.5 from 168
+///  to 29 km/h each time, about 10 m/s²; the rig swung round under it, and at 14:27:42 hit something.)
 ///  Only above 50 km/h and only while the assists steer: turning at a junction is none of its business.
 /// </summary>
 public class SteerGuard
@@ -23,8 +27,9 @@ public class SteerGuard
     public const float TripLateral = 10f;     // m/s² of sideways force asked for before it steps in
     public const float HoldLateral = 5f;      // m/s² it allows while holding
     public const float ReleaseSpeed = 8.5f;   // m/s (30 km/h): slow enough to take the turn
-    public const float Brake = 0.5f;
-    public const double Longest = 10;
+    public const float CalmLateral = 7f;      // m/s²: ETS2LA asking for no more than this may have the wheel back
+    public const float Brake = 0.12f;         // measured: about 3.5 m/s² with this truck; 0.5 is 10
+    public const double Longest = 15, Calm = 0.3, Patience = 0.4;
     private const float Rate = 1.5f;          // steering units a second while holding
     private const float FallbackGain = 0.1f;  // only to size the limit while the truck's steering is not learned
 
@@ -32,7 +37,8 @@ public class SteerGuard
     public State Now { get; private set; }
     public string Status { get; private set; } = "";
 
-    private double last, since, overSince = -1, coolUntil;
+    private double last, since, overSince = -1, coolUntil, calmSince = -1;
+    private bool braking;
     private float steer, calm, help;
 
     /// <summary>Largest steering that keeps the sideways force under this at this speed.</summary>
@@ -44,7 +50,7 @@ public class SteerGuard
         double dt = last > 0 ? Math.Clamp(v.Now - last, 0, 0.2) : 0.05;
         last = v.Now;
         GuardOut o = Core(v, dt);
-        Status = Now == State.Holding ? "holding the wheel, braking"
+        Status = Now == State.Holding ? braking ? "holding the wheel, slowing down" : "holding the wheel"
                : !v.Enabled ? "off"
                : !v.Allowed ? "off: assists not engaged"
                : v.Busy ? "another steering helper has the wheel"
@@ -63,6 +69,13 @@ public class SteerGuard
                 overSince = -1;
                 return default;
             }
+            if (v.Alone)
+            {
+                Now = State.Holding;
+                (since, calmSince, braking, help) = (v.Now, -1, true, 0f);
+                calm = steer = Math.Clamp(v.GameSteer, -Cap(v.Speed, v.Gain, HoldLateral), Cap(v.Speed, v.Gain, HoldLateral));
+                return Hold(v, dt, $"Steering limiter: nobody is steering at {v.Speed * 3.6f:F0} km/h and there is no lane to follow: holding the wheel, slowing down");
+            }
             float trip = Cap(v.Speed, v.Gain, TripLateral);
             float demand = MathF.Abs(v.GameSteer);
             if (demand < trip)
@@ -76,20 +89,35 @@ public class SteerGuard
 
             Now = State.Holding;
             since = v.Now;
+            calmSince = -1;
+            braking = false;
             steer = calm;
             help = 0f;
             float lateral = demand * MathF.Abs(v.Gain ?? FallbackGain) * v.Speed * v.Speed;
             return Hold(v, dt, $"Steering limiter: ETS2LA steered {v.GameSteer:+0.00;-0.00} at {v.Speed * 3.6f:F0} km/h " +
-                               $"(about {lateral:F0} m/s² sideways), holding the wheel and braking");
+                               $"(about {lateral:F0} m/s² sideways), holding the wheel");
         }
 
         if (!v.Enabled || !v.Allowed || v.YouAct) return Release(v, 3, "you took over, let go");
-        if (v.Now - since > Longest) return Release(v, 3, "10 s, handing the steering back");
-        if (v.Speed < ReleaseSpeed) return Release(v, 0, $"slowed to {v.Speed * 3.6f:F0} km/h, steering handed back");
-        return Hold(v, dt, null);
+        if (v.Busy) return Release(v, 0, "another steering helper took the wheel");
+        if (!v.Alone && v.Now - since > Longest) return Release(v, 3, "15 s, handing the steering back");
+        // With nobody to hand it to, down to a standstill and there it stays: cruise control would only speed up again, unsteered.
+        if (v.Speed < ReleaseSpeed && !v.Alone) return Release(v, 0, $"slowed to {v.Speed * 3.6f:F0} km/h, steering handed back");
+        bool fits = !v.Alone && MathF.Abs(v.Demand ?? 0f) <= Cap(v.Speed, v.Gain, CalmLateral);
+        if (!fits) calmSince = -1;
+        else if (calmSince < 0) calmSince = v.Now;
+        else if (v.Now - calmSince >= Calm)
+            return Release(v, 0, $"ETS2LA's steering is calm again after {v.Now - since:F1} s{(braking ? $", slowed to {v.Speed * 3.6f:F0} km/h" : ", did not brake")}, handed back");
+        string? note = null;
+        if (!fits && !braking && v.Now - since >= Patience)
+        {
+            braking = true;
+            note = v.Demand == null ? "Steering limiter: ETS2LA has stopped steering, slowing down gently" : $"Steering limiter: ETS2LA still asks for {v.Demand:+0.00;-0.00}, slowing down gently";
+        }
+        return Hold(v, dt, note, fits);
     }
 
-    private GuardOut Hold(in GuardView v, double dt, string? note)
+    private GuardOut Hold(in GuardView v, double dt, string? note, bool fits = false)
     {
         float cap = Cap(v.Speed, v.Gain, HoldLateral);
         float target = Math.Clamp(calm, -cap, cap);
@@ -101,7 +129,9 @@ public class SteerGuard
         }
         steer += Math.Clamp(target - steer, -Rate * (float)dt, Rate * (float)dt);
         steer = Math.Clamp(steer, -cap, cap);
-        return new GuardOut(steer, Brake, "STEERING LIMITER: wheel held, slowing down. Steer to take over", note, true);
+        return braking && !fits
+            ? new GuardOut(steer, Brake, "STEERING LIMITER: wheel held, slowing down. Steer to take over", note, true)
+            : new GuardOut(steer, 0f, "STEERING LIMITER: wheel held. Steer to take over", note, true);
     }
 
     private GuardOut Release(in GuardView v, double cool, string why)

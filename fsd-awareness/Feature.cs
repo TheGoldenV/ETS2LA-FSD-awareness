@@ -18,7 +18,13 @@ public abstract class Feature
 
     public bool Running => running;
 
+    /// <summary>Processor time its thread has had, ms.</summary>
+    public double Used { get; private set; }
+
     public virtual void Tick() { }
+
+    /// <summary>Its tick has failed ten times in a row: let go of whatever it holds. The game keeps the last steering and pedal it was sent.</summary>
+    protected virtual void Failing() { }
 
     /// <summary>Starts ticking. Each feature has its own thread, as ETS2LA gives each plugin.</summary>
     public virtual void OnEnable()
@@ -44,13 +50,15 @@ public abstract class Feature
     private void Run()
     {
         var clock = Stopwatch.StartNew();
-        double nextLog = 0;
+        double nextLog = 0, usedAt = 0;
+        int failed = 0;
         while (running)
         {
             double start = clock.Elapsed.TotalMilliseconds;
-            try { Tick(); }
+            try { Tick(); failed = 0; }
             catch (Exception e)
             {
+                if (++failed == 10) try { Failing(); } catch { }
                 // At most one line every 5 s per feature: a broken tick repeats 30 times a second.
                 if (start >= nextLog)
                 {
@@ -58,6 +66,7 @@ public abstract class Feature
                     nextLog = start + 5000;
                 }
             }
+            if (start - usedAt > 2000) (usedAt, Used) = (start, PcLoad.ThreadTime());
             double wait = 1000.0 / MathF.Max(TickRate, 0.5f) - (clock.Elapsed.TotalMilliseconds - start);
             if (wait >= 1) Thread.Sleep((int)wait);
         }

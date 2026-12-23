@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Numerics;
 
+using Autonomy;
 using BlindSpotBeeper;
 using ETS2LA.Audio;
 using ETS2LA.Backend.Events;
@@ -23,7 +24,7 @@ using TruckLib.ScsMap;
 namespace CrossTraffic;
 
 /// <summary>Window showing the junction ahead, who has priority, and what is coming.</summary>
-public class CrossTrafficPlugin : Feature
+public partial class CrossTrafficPlugin : Feature
 {
     public override PluginInformation Info => new PluginInformation
     {
@@ -78,13 +79,37 @@ public class CrossTrafficPlugin : Feature
     private volatile int[] boxed = Array.Empty<int>();   // vehicles to put a red box on
     private double boxedUntil;
     private readonly HashSet<int> brakingFor = new();
+    private readonly LaneWays ways = new();                                   // which way lanes may be driven, learnt from traffic
+    private readonly Dictionary<Vector3[], int> kinds = new();                // what each lane line is, for that
+    private string waysTold = "";
+    private double votedAt, bendAt;
+    private readonly OncomingBeside beside = new();
+    private readonly WrongWay wrongWay = new();
+    private double wrongWayAt = -100;
+    private readonly SignalWatch signals = new();
+    private readonly TurnDesire desire = new();
+    private readonly ControlChannelDefinition desireChannel = new() { Id = "CrossTraffic.TurnDesire", Timeout = 0.5f };
+    private readonly RouteTrust trust = new();
+    private bool distrusted;
+    private double slowToldAt = -100;
+    private int blinkTold;
+    private double pushedAt = -100, bendWarnedAt = -100, guideNagAt, tollNagAt = -100;
+    private float bendLimit = 999f, bendBefore = 999f;
+    private readonly ReverseGuard rollback = new();
+    private string creepWhy = "";
     private readonly Dictionary<ulong, List<Vector3[]>> laneLines = new();
     private (Vector3 At, List<Vector3[]> Lines) lanesAround = (default, new());
+    private readonly Dictionary<Vector3[], Strip> strips = new();        // the emergency lane beside a road's outer lane
+    private readonly HashSet<Vector3[]> hidden = new();                  // lanes of roads the game hides and sends no traffic on
+    private readonly Dictionary<string, (float Right, float Left)> spaces = new();
+    private List<Strip> stripsNear = new();
+    private List<Vector3[]> hiddenNear = new(), closedNow = new(), openLanes = new(), lanesOpen = new();
+    private List<Vector3[]>? openOf;
     private readonly Dictionary<Vector3[], Vector3[]> centres = new();   // road middle beside each two-way road lane
     private bool halfOver;          // your truck is at least half into the other direction
     private readonly Calm calm = new();
-    private readonly Recorder recorder = new();
-    private Seen seen;              // for the recorder
+    private readonly Diary diary = new();
+    private Seen seen;              // what the last tick saw
     private readonly Toll toll = new();
     private readonly ControlChannelDefinition enter = new() { Id = "CrossTraffic.Activate", Timeout = 0.5f };
     private volatile Vector3[]? gateLine;   // across the barrier ahead, for the road overlay
@@ -112,15 +137,19 @@ public class CrossTrafficPlugin : Feature
         Alpha = 0.85f,
     };
 
+    // What has to work at once the first time it is needed.
+    private static readonly Type[] Emergency = { typeof(CrossTrafficPlugin), typeof(Alone), typeof(LanePath), typeof(LaneKeep), typeof(SteerGuard), typeof(ObstacleField), typeof(Aeb), typeof(Recovery), typeof(BackOut), typeof(BackDrive) };
+
     public override void OnEnable()
     {
         GameTelemetry.Current.ReadTrailerData = true;
+        Warm.Up(Emergency);
         Events.Current.Subscribe<PlannedPathData>("Pathfinding.PlannedPathData", OnPath);
         Events.Current.Subscribe<string>("Tgv.Note", OnNote);
         try { Events.Current.Subscribe<ETS2LA.Game.SDK.NavigationData>(ETS2LA.Game.SDK.NavigationProvider.Current.EventString, OnNavigation); }
         catch (Exception e) { Logger.Warn($"Cross traffic: no GPS route: {e.Message}"); }
         Events.Current.Subscribe<ControlEvent>(GameOutput.Current.EventString, OnControl);
-        Events.Current.Subscribe<string>("Tgv.Save", OnSave);
+        RecordStart();
         OverlayHandler.Current.RegisterWindow(window, Render);
         base.OnEnable();
     }
@@ -139,13 +168,15 @@ public class CrossTrafficPlugin : Feature
                 Variables = new ControlVariables { steering = 0f },
             });
         laneKeep.Reset();
+        LeaveShoulder();
         if (tollGuide.Now != TollGuide.State.Off) SendSteer(tollChannel, 0f, 100f);
+        WheelBack();
         tollGuide = new TollGuide();
         Events.Current.Unsubscribe<string>("Tgv.Note", OnNote);
         try { Events.Current.Unsubscribe<ETS2LA.Game.SDK.NavigationData>(ETS2LA.Game.SDK.NavigationProvider.Current.EventString, OnNavigation); } catch { }
         Events.Current.Unsubscribe<ControlEvent>(GameOutput.Current.EventString, OnControl);
-        Events.Current.Unsubscribe<string>("Tgv.Save", OnSave);
-        recorder.Flush(wait: true);
+        diary.Reset();
+        RecordStop();
         Events.Current.Unsubscribe<PlannedPathData>("Pathfinding.PlannedPathData", OnPath);
         OverlayHandler.Current.UnregisterWindow(window);
         if (rendererRegistered) OverlayHandler.Current.AR?.UnregisterRenderCallback(RendererName);
@@ -153,6 +184,9 @@ public class CrossTrafficPlugin : Feature
         boxed = Array.Empty<int>();
         laneLines.Clear();
         centres.Clear();
+        driven.Clear();
+        strips.Clear();
+        hidden.Clear();
         lanesAround = (default, new());
         lanesByPrefab.Clear();
         rings.Clear();
@@ -165,17 +199,29 @@ public class CrossTrafficPlugin : Feature
 
     private void OnPath(PlannedPathData data) => path = data;
 
-    private void OnNote(string text) => recorder.Heard(text);
-    private void OnSave(string why) => recorder.SaveNow(why);
+    private void OnNote(string text)
+    {
+        bool kept = false;
+        RecordHeard(text, ref kept);
+        if (!kept) diary.Heard(text);
+    }
+
+    // For a more thorough record than the diary, in a file of its own (see "personal" in the project file). Not there: nothing is called.
+    partial void RecordStart();
+    partial void RecordStop();
+    partial void RecordPause();
+    partial void RecordNow(string why);
+    partial void RecordHeard(string text, ref bool kept);
+    partial void RecordTick(double now, GameTelemetryData data, List<Unit> rig, float brake, float creep, string why, string[] panel, IEnumerable<Body> bodies, ref bool kept);
 
     public override void Tick()
     {
         GameTelemetryData data = GameTelemetry.Current.GetCurrentData();
-        if (!data.sdkActive) { LetGo(); panel = null; recorder.Flush(); return; }
-        if (data.paused) { recorder.Flush(); return; } // you may never unpause
+        if (!data.sdkActive) { LetGo(); LeaveShoulder(); panel = null; diary.Reset(); RecordPause(); return; }
+        if (data.paused) { diary.Reset(); RecordPause(); return; } // you may never unpause
 
         List<Unit> rig = Rig.Read(data);
-        if (rig.Count == 0) { LetGo(); panel = null; return; }
+        if (rig.Count == 0) { LetGo(); LeaveShoulder(); panel = null; return; }
 
         Vector3 truck = data.truckPlacement.coordinate.ToVector3();
         float speed = Rig.Speed(data);
@@ -186,6 +232,7 @@ public class CrossTrafficPlugin : Feature
 
         var lines = new List<Line>();
         brake = creep = 0f;
+        junctionWas = junctionAhead;
         junctionAhead = 999f;
         bobtail = rig.Count == 1;
         AddCollision(lines, data, rig[0], Geometry.RigLength(rig));
@@ -222,16 +269,41 @@ public class CrossTrafficPlugin : Feature
 
             AddHeadOn(lines, route, movers, rig[0].Front, data, Rig.Blinker(data));
         }
+        SlowForBends(lines, data, rig[0], planned, speed);
+        Obey(lines, data, speed, rig[0].Front);
+        AgainstTraffic(lines, data, speed);
 
         GuardLimit(data);
-        KeepLane(lines, data, rig[0], planned, speed);
+        KeepLane(lines, data, rig, planned, sampled, speed);
         PushQueue(lines, data, rig[0], speed, Geometry.RigLength(rig));
-        GuardSteering(lines, data, rig[0], speed);
-        HoldRoute(lines, data, planned is { HasError: false, PlannedPath.Count: > 0 }, speed);
+        if (!evade.Active) GuardSteering(lines, data, rig[0], speed);
+        HoldRoute(lines, data, planned is { HasError: false, PlannedPath.Count: > 0 } && !alone.Now, speed);
         bool hitNow = AfterHit(lines, data, rig.Count, speed);
         Rescue rescue = Recover(lines, data, rig, planned, speed, hitNow);
         rescue = GetBack(lines, data, rig, speed, hitNow, rescue);
+        waits = Waiting(rescue.Owns, rig[0], speed);
+        // Backing up to get round something solid: the autonomy part says how, the pedals and gears are here.
+        bool backing = !rescue.Owns && Allowed && BackOrder.Now is { } asked && asked.Fresh(Wheel.Time);
+        if (backing)
+        {
+            var o = BackOrder.Now!;
+            if (o.Reverse) Press(reverseKey, new ControlVariables { gearreverse = true });
+            if (o.Drive) Press(driveKey, new ControlVariables { geardrive = true });
+            rescue = new Rescue(o.Brake, o.Throttle, false, false, true, o.Panel, null);
+            lines.Insert(0, new Line(o.Panel, Amber));
+        }
         if (rescue.Owns) brake = creep = 0f;
+        else if (evade.Active) (brake, creep, why) = (evadeBrake, 0f, "swerving");   // full braking would leave the tyres nothing to steer with
+        // Going backwards unasked beats everything but our own backing off.
+        var roll = rollback.Step(new ReverseGuard.View(clock.Elapsed.TotalSeconds, Allowed && FsdAwareness.Switches.RollBack, rescue.Owns,
+            data.truckInt.gear, speed, Rig.YourThrottle(data), data.truckFloat.gameThrottle, new Vector2(truck.X, truck.Z), Ahead2(rig[0])));
+        if (roll.Drive) Press(driveKey, new ControlVariables { geardrive = true });
+        if (roll.Note != null)
+        {
+            Rig.Report($"Cross traffic: {roll.Note}");
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+        }
+        if (roll.Panel != null) lines.Insert(0, new Line(roll.Panel, Red));
 
         double time = clock.Elapsed.TotalSeconds;
         if (brake > 0f && brakingFor.Count > 0)
@@ -241,11 +313,19 @@ public class CrossTrafficPlugin : Feature
         }
         else if (time > boxedUntil) boxed = Array.Empty<int>();
 
-        if (rescue.Owns)
+        Rig.PedalWhy = rollback.Active ? "rolling backwards" : rescue.Owns ? rescue.Panel?.ToLowerInvariant() ?? "crash recovery"
+                     : brake > 0f ? why.TrimStart() : creep > 0f ? creepWhy : "";
+        if (rollback.Active)
+        {
+            wasBraking = true;
+            Pedal.Hold(channel, roll.Brake);
+        }
+        else if (rescue.Owns)
         {
             // Backing off after a crash: the only one at the pedals.
             wasBraking = true;
             if (rescue.Throttle > 0f) Pedal.Drive(channel, rescue.Throttle, 50f);
+            else if (backing) Pedal.Hold(channel, rescue.Brake);      // in reverse too
             else Pedal.Brake(channel, rescue.Brake, data);
         }
         else if (brake > 0f)
@@ -253,7 +333,7 @@ public class CrossTrafficPlugin : Feature
             if (!wasBraking) Logger.Info($"Cross traffic: braking {brake:F2} at {speed * 3.6f:F0} km/h, {why}");
             wasBraking = true;
             Pedal.Brake(channel, brake, data);
-            lines.Insert(0, new Line("BRAKING (throttle to override)", Red));
+            lines.Insert(0, brake < 0.1f ? new Line("EASING OFF (throttle to override)", Amber) : new Line("BRAKING (throttle to override)", Red));
         }
         else if (creep > 0f)
         {
@@ -271,9 +351,97 @@ public class CrossTrafficPlugin : Feature
             (boxed, gateLine ?? Array.Empty<Vector3>(), gateColor == 0x30FF30FF,
              lines.Select(l => l.Text).ToArray(),
              lines.Select(l => l.Color == Red ? 2 : l.Color == Amber ? 1 : l.Color == Green ? 3 : 0).ToArray()));
-        recorder.Gps = gpsLine.Line;
-        recorder.Tick(time, data, rig, seen, path, brake, creep, brake > 0f ? why : "",
-                      lines.Select(l => l.Text).ToArray(), bodies);
+        // Standing for no known reason: a way round what is in the way may only be back on the route much further on.
+        if (MathF.Abs(speed) > 0.5f || waits != "") furtherAt = -100;
+        else if (time - furtherAt > 1) { furtherAt = time; further = planned is { HasError: false, PlannedPath.Count: > 0 } ? SampleRoute(planned, truck, 280f) : null; }
+        TellFacts(sampled, rig[0], speed);
+        bool recorded = false;
+        string[] shown = lines.Select(l => l.Text).ToArray();
+        RecordTick(time, data, rig, brake, creep, brake > 0f ? why : "", shown, bodies, ref recorded);
+        if (!recorded) diary.Tick(time, data, rig, seen.Hit, path, brake, brake > 0f ? why : "", shown, bodies);
+    }
+
+    // For the autonomy part, which plans on its own thread.
+    private string waits = "";
+    private List<RoutePoint>? further;
+    private double furtherAt = -100;
+    private float freeBehind = 99f;
+    private bool comingBehind;
+
+    // What it stands for that will pass by itself. Empty: nothing but what the scan may show.
+    private string Waiting(bool busy, Unit truck, float speed)
+    {
+        if (busy || recovery.Now != Recovery.Phase.Idle || wrongSide.Now != WrongSide.Phase.Idle) return "getting out of a crash";
+        if (push.Now != QueuePush.State.Idle || evade.Active || shoulder.Active) return "another helper";
+        var wish = Wish.Now;
+        if (brake > 0f && !(wish.Fresh(Wheel.Time) && why == wish.Why)) return why.Trim();
+        float angle = truck.Heading * MathF.Tau;
+        var forward = new Vector3(-MathF.Sin(angle), 0, -MathF.Cos(angle));
+        var right = new Vector3(-forward.Z, 0, forward.X);
+        Vector3 front = truck.Origin + forward * truck.Front;
+        foreach (var b in bodies)
+        {
+            Vector3 d = b.Position - front;
+            float gap = Vector3.Dot(d, forward) - b.Length / 2f;
+            if (gap is > -4f and < 12f && MathF.Abs(Vector3.Dot(d, right)) < 2.6f && MathF.Abs(d.Y) < 4f) return "somebody ahead";
+        }
+        return LightsAhead(front, forward, 40f).Lit ? "a traffic light" : "";
+    }
+
+    private void TellFacts(List<RoutePoint>? route, Unit truck, float speed)
+    {
+        var lane = seen.Lane;
+        float angle = truck.Heading * MathF.Tau;
+        var forward = new Vector3(-MathF.Sin(angle), 0, -MathF.Cos(angle));
+        var right = new Vector3(-forward.Z, 0, forward.X);
+        Vector3 front = truck.Origin + forward * truck.Front;
+        var sight = LaneSight.Of(lane, front, forward, speed);
+        var others = new List<RoadUser>();
+        foreach (var b in bodies)
+        {
+            Vector3 d = b.Position - front;
+            float ahead = Vector3.Dot(d, forward);
+            if (MathF.Abs(d.Y) > 6f || ahead is < -120f or > 250f) continue;
+            var spot = ahead > 5f ? lane?.Locate(b.Position) : null;
+            others.Add(new RoadUser(b.Id, spot?.Along ?? ahead, spot?.Side ?? Vector3.Dot(d, right) + (lane == null ? 0f : sight.Offset), Vector3.Dot(b.Velocity, forward), b.Length));
+        }
+        int changing = 0;
+        try { if (path?.PlannedPath.FirstOrDefault() is { targetLaneIndex: not 0 } item) changing = Geometry.Change(item.laneIndex, item.targetLaneIndex, (int)item.direction).Side; }
+        catch { } // the path can change under us
+        Facts.Now = new Facts
+    {
+        Time = Wheel.Time,
+        // Not while the green line, your turn or the emergency lane is followed instead of it.
+        Route = routeNow && route != null ? route.Select(p => p.Position).ToArray() : Array.Empty<Vector3>(),
+        Lane = seen.Lane?.Points.ToArray() ?? Array.Empty<Vector3>(),
+        Gps = gpsNodes,
+        NearDestination = NearDestination,
+        Gain = GainAt(speed) ?? wheelGain.Value,
+        Curvature = turning.Rate / MathF.Max(speed, 1f),
+        YouSteer = steerHeld,
+        Standing = standing,
+        Junction = junctionAhead,
+        Others = others.ToArray(),
+        Bend = sight.Bend,
+        Off = lane == null ? 99f : sight.Offset,
+        Heading = sight.Heading,
+        Opposite = halfOver || Rig.PassingOpposite,
+        Changing = changing,
+        Waits = waits,
+        Further = routeNow && furtherAt > 0 && further != null ? further.Select(p => p.Position).ToArray() : Array.Empty<Vector3>(),
+        Behind = freeBehind,
+        Approaching = comingBehind,
+    };
+    }
+    private (Vector3 At, float ToEnd)[] gpsNodes = Array.Empty<(Vector3, float)>();
+    private Box[] standing = Array.Empty<Box>();
+
+    // Corners of a vehicle on the ground, the first and the last one along its length.
+    private static Box BoxOf(IReadOnlyList<Vector3> c)
+    {
+        Vector2 a = new(c[0].X, c[0].Z), b = new(c[1].X, c[1].Z), d = new(c[3].X, c[3].Z), length = d - a;
+        float along = length.Length();
+        return new Box((a + b + d + new Vector2(c[2].X, c[2].Z)) / 4f, along > 0.1f ? length / along : Vector2.UnitY, along / 2f, Vector2.Distance(a, b) / 2f);
     }
 
     private float lastDamage = -1;
@@ -286,7 +454,7 @@ public class CrossTrafficPlugin : Feature
     private bool AfterHit(List<Line> lines, GameTelemetryData data, int rigCount, float speed)
     {
         double now = clock.Elapsed.TotalSeconds;
-        float damage = Recorder.Damage(data);
+        float damage = Diary.Damage(data);
         bool hitNow = lastDamage >= 0 && rigCount == lastRig && damage - lastDamage > 0.005f;
         (lastDamage, lastRig) = (damage, rigCount);
         if (hitNow && Allowed && speed > 15f / 3.6f)
@@ -326,26 +494,34 @@ public class CrossTrafficPlugin : Feature
             if (light.type != ETS2LA.Game.SDK.SemaphoreType.GATE || light.position == Vector3.Zero) continue;
             Vector3 at = light.GetWorldCoordinates();
             if (MathF.Abs(at.Y - truck.Origin.Y) > 8f || Vector2.Distance(new(at.X, at.Z), front) > 160f) continue;
-            posts.Add(new Post(light.id, new Vector2(at.X, at.Z), light.state));
+            posts.Add(new Post(light.id, new Vector2(at.X, at.Z), Toll.State(light.state)));
         }
         float speed = Rig.Speed(data);
         // Your steering keys come as single taps: one tap is not taking over. Held or tapped for
         // half a second within a second is (it let go at the first tap on 11 Dec, before it had steered).
         double tNow = clock.Elapsed.TotalSeconds, dtSteer = Math.Clamp(tNow - steerSeenAt, 0, 0.3);
         steerSeenAt = tNow;
-        steerHeld = MathF.Abs(data.truckFloat.userSteer) > 0.15f ? steerHeld + (float)dtSteer : MathF.Max(0f, steerHeld - (float)dtSteer * 0.5f);
+        steerHeld = YourWheel.Steers(data.truckFloat.userSteer, data.truckFloat.gameSteer, Wheel.Shared.Sent(Wheel.Time) ?? Asked(tNow) ?? 0f) ? steerHeld + (float)dtSteer : MathF.Max(0f, steerHeld - (float)dtSteer * 0.5f);
         GpsAhead(new Vector3(front.X, truck.Origin.Y, front.Y)); // keeps the distance to the destination current
-        var r = tollGuide.Step(new GuideView(tNow, Allowed && laneKeep.Now == LaneKeep.State.Off && !NearDestination,
-            FsdAwareness.Switches.TollGuide, speed, learner.GainAt(speed), steerHeld > 0.5f,
+        var r = tollGuide.Step(new GuideView(tNow, Allowed && !Outranked(Hand.TollGuide) && desire.Now != TurnDesire.State.Going && laneKeep.Now == LaneKeep.State.Off && !NearDestination,
+            FsdAwareness.Switches.TollGuide, speed, GainAt(speed), steerHeld > 0.5f,
             front, forward, rigLength, turning.Rate / MathF.Max(speed, 1f), posts,
             route?.Select(p => new Vector2(p.Position.X, p.Position.Z)).ToList()));
         if (r.Steer is float steer) SendSteer(tollChannel, steer, 100f); // above lane assist (weight 1)
         // Once a second while it steers: what it sends and what the game shows, to see it take hold.
-        if (tollGuide.Now == TollGuide.State.On && tNow - guideToldAt >= 1)
+        if (tollGuide.Now == TollGuide.State.On && tNow - guideToldAt >= (MathF.Abs(speed) < 0.3f ? 60 : 1))
         {
             guideToldAt = tNow;
             Rig.Report($"Toll guide: sending {tollGuide.Steer:+0.000;-0.000}, game wheel {data.truckFloat.gameSteer:+0.00;-0.00}, "
                        + $"{tollGuide.Side:+0.0;-0.0} m right of the booth line, heading {tollGuide.Heading * 180f / MathF.PI:+0;-0}°");
+        }
+        // Standing in a booth with nothing happening: nobody may be at the desk.
+        if (tollGuide.Now != TollGuide.State.On || MathF.Abs(speed) > 0.3f) guideNagAt = tNow + 90;
+        else if (tNow > guideNagAt)
+        {
+            guideNagAt = tNow + 120;
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+            Rig.Report("Toll guide: standing in the booth for a while now, have a look");
         }
         float y = truck.Origin.Y + 0.2f;
         Events.Current.Publish<(Vector3[], bool)>("CrossTraffic.Guide",
@@ -359,8 +535,9 @@ public class CrossTrafficPlugin : Feature
         }
     }
 
-    private static void SendSteer(ControlChannelDefinition channel, float steer, float weight = 1f)
+    private void SendSteer(ControlChannelDefinition channel, float steer, float weight = 1f)
     {
+        if (!Wheel.Shared.Take(HandOf(channel), Wheel.Time, steer)) return;      // a stronger one is steering
         _ = GameOutput.Current;
         Events.Current.Publish<ControlEvent>(GameOutput.Current.EventString, new ControlEvent
         {
@@ -370,12 +547,26 @@ public class CrossTrafficPlugin : Feature
         });
     }
 
+    private Hand HandOf(ControlChannelDefinition c) => c == evadeChannel ? Hand.Swerve : c == wrongChannel ? Hand.WrongSide : c == tollChannel ? Hand.TollGuide
+        : c == pushChannel ? Hand.QueuePush : c == guardChannel ? Hand.SteerGuard : Hand.LaneKeep;
+    private static bool Outranked(Hand who) => Wheel.Shared.Above(who, Wheel.Time);
+
     private readonly SteerLearner learner = new();
+    // Once lane assist has steered a while (so steering works at all), the measured answer of the wheel.
+    private float? GainAt(float speed) => learner.GainAt(speed) == null ? null : wheelGain.Value;
     private readonly LaneKeep laneKeep = new();
     private readonly ControlChannelDefinition steerChannel = new() { Id = "CrossTraffic.LaneKeep", Timeout = 0.15f };
     private double routeSeenAt = -100;
+    private bool routeNow;
+    private double wallSince = -1;
+    private readonly HeldLine heldLine = new();
     private int keepBlink;
     private double keepBlinkAt = -100;
+
+    // What lane assist asks for, also while something stronger has the wheel. Null: nothing for 0.3 s.
+    private volatile Tuple<double, float>? askedBox;
+    private (double T, float S) asked { set => askedBox = Tuple.Create(value.T, value.S); }
+    private float? Asked(double now) => askedBox is { } a && now - a.Item1 < 0.3 ? a.Item2 : null;
 
     // What lane assist sends, to learn how the truck answers it.
     private void OnControl(ControlEvent e)
@@ -383,65 +574,486 @@ public class CrossTrafficPlugin : Feature
         try
         {
             if (e.ChannelDefinition?.Id == "LaneAssist.SteeringCorrection" && e.Variables?.steering is float s)
+            {
                 learner.Sent(clock.Elapsed.TotalSeconds, s);
+                asked = (clock.Elapsed.TotalSeconds, s);
+                if (s != 0f) askedLast = clock.Elapsed.TotalSeconds;
+            }
         }
         catch { } // never break the bus
     }
 
     // Pathfinding drops the route where it cannot read a junction (map mods): lane assist then
     // stops steering. Follow the map's lane meanwhile, for a few seconds at most.
-    private void KeepLane(List<Line> lines, GameTelemetryData data, Unit truck, PlannedPathData? planned, float speed)
+    private bool wasGoing, swinging, routeChanging;
+    private float? closedAhead, wallAhead;
+    private double closedToldAt = -100;
+    private List<Vector3>? routePoints;
+    private double youSteeredAt = -100;
+    private readonly Swing swing = new();
+    private readonly WheelGain wheelGain = new();
+    private double noRoomAt = -100, noRoomSince = -1;
+
+    private SwingPlan? PlanRig(LanePath lane, List<Unit> rig, Vector3 front, Vector3 forward, float speed, float wheel)
+    {
+        Unit truck = rig[0];
+        static Vector2 On(Unit u, float along) => new Vector2(u.Origin.X, u.Origin.Z) + Ahead2(u) * along;
+        var tows = new List<Tow>();
+        for (int i = 1; i < rig.Count; i++)
+        {
+            float length = rig[i].Hook - rig[i].Axle;
+            if (length < 1f) continue;                              // a dolly right over its hitch
+            // Back to the next one's hitch, measured where that is now.
+            float back = i + 1 < rig.Count ? MathF.Max(Vector2.Distance(On(rig[i], rig[i].Axle), On(rig[i + 1], rig[i + 1].Hook)), 0f) : 0f;
+            tows.Add(new Tow(On(rig[i], rig[i].Axle), length, back));
+        }
+        // Three quarters of the sideways force a loaded trailer stands, and never quite full lock.
+        float gain = MathF.Abs(wheelGain.Value), most = MathF.Min(0.95f * gain, 2.5f / MathF.Max(speed * speed, 1f));
+        bool twoWay = Rig.OncomingLeft || RoadHelp.OverLine(lanesAround.Lines.Where(centres.ContainsKey).Select(l => (l, centres[l])), front, forward) is { Left: < 1.5f and > -1.5f };
+        return swing.Plan(lane, new SwingView(new Vector2(front.X, front.Z), new Vector2(forward.X, forward.Z), speed,
+            wheel * wheelGain.Value, truck.Front - truck.Axle, truck.Hook - truck.Axle, tows, most, LaneKeep.RateAt(speed) * gain, twoWay ? 0.9f : 1.8f));
+    }
+
+    // Slow enough for the corner the plan drives, and a word when the trailer will not make it.
+    private void MindTrailer(List<Line> lines, GameTelemetryData data, SwingPlan plan, float speed)
     {
         double now = clock.Elapsed.TotalSeconds;
+        float limit = MathF.Max(MathF.Sqrt(1.6f / MathF.Max(plan.Tightest, 0.005f)), 2.8f);
+        if (BendSpeed.Brake(speed, limit) is > 0f and var slow)
+        {
+            brake = MathF.Max(brake, slow);
+            why = $"slowing to {limit * 3.6f:F0} km/h so the trailer follows";
+        }
+        if (!plan.NoRoom) { noRoomSince = -1; return; }
+        if (noRoomSince < 0) noRoomSince = now;
+        if (now - noRoomSince < 0.7) return;
+        lines.Insert(0, new Line($"TRAILER: no room, it would cut {MathF.Abs(plan.Trailer):F1} m {(plan.Trailer < 0 ? "left" : "right")}. Take over", Red));
+        if (now - noRoomAt > 20)
+        {
+            noRoomAt = now;
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+            Rig.Report($"Cross traffic: the trailer would cut {MathF.Abs(plan.Trailer):F1} m {(plan.Trailer < 0 ? "left" : "right")} of the lane even the best way: stopping, back up or steer yourself");
+        }
+        if (Rig.YourThrottle(data) > 0.9f) return;
+        brake = MathF.Max(brake, 0.25f);
+        why = "no room for the trailer";
+    }
+
+
+    private static Vector2 Ahead2(Unit truck) => new(-MathF.Sin(truck.Heading * MathF.Tau), -MathF.Cos(truck.Heading * MathF.Tau));
+
+    private int WayOf(Vector3[] lane) => kinds.TryGetValue(lane, out int kind) ? ways.Way(kind, lane, driven.GetValueOrDefault(lane)) : 0;
+    private readonly Dictionary<Vector3[], int> driven = new();       // which way the map says it goes
+
+    // Which way lanes run, and which side cars come at you on: from the traffic, twice a second.
+    private void LearnWays(List<Vector3[]> lanes, Self me, double now)
+    {
+        var right = new Vector3(-me.Forward.Z, 0, me.Forward.X);
+        if (MathF.Abs(me.TurnRate) < 0.1f)
+            foreach (var b in bodies)
+            {
+                Vector3 d = b.Position - me.Front;
+                if (MathF.Abs(d.Y) > 4f) continue;
+                float ahead = Vector3.Dot(d, me.Forward), across = Vector3.Dot(d, right), along = Vector3.Dot(b.Velocity, me.Forward);
+                beside.Note(now, ahead, across, along);
+                if (me.Speed > 5f) wrongWay.Note(now, b.Id, ahead, across, along, Vector3.Dot(b.Velocity, right));
+            }
+        (Rig.OncomingLeft, Rig.OncomingRight) = (beside.Is(-1, now), beside.Is(1, now));
+        if (now - votedAt < 0.5) return;
+        votedAt = now;
+        foreach (var b in bodies)
+        {
+            if (new Vector2(b.Velocity.X, b.Velocity.Z).Length() < 4f || Vector3.Distance(b.Position, me.Front) > 150f) continue;
+            if (LaneWays.On(lanes, b.Position, b.Velocity) is { } on && kinds.TryGetValue(on.Lane, out int kind)) ways.Vote(kind, b.Id, on.Lane, on.Along);
+        }
+        string known = $"{ways.Way(1)},{ways.Way(2)},{ways.Way(3)}";
+        if (known == waysTold) return;
+        waysTold = known;
+        Rig.Report($"Cross traffic: which way lanes run, from the traffic: {ways}");
+    }
+
+    // Your own indicator: take that road. Returns the line to follow while it does.
+    private double openAt = -100;
+    private List<Vector3[]> OpenLanes(List<Vector3[]> all, Vector3 you, List<Vector3>? gps, double now)
+    {
+        var walls = Autonomy.Walls.Now;
+        if (hiddenNear.Count == 0 && walls.Count == 0) { closedNow = hiddenNear; return all; }
+        if (!ReferenceEquals(openOf, all) || now - openAt > 1)
+        {
+            openAt = now;
+            var closed = ClosedRoads.Closed(walls.Count == 0 ? hiddenNear : hiddenNear.Union(all.Where(walls.Closes)), you, gps);
+            // The same list as long as nothing changed: the lane search keeps an index of it.
+            if (!ReferenceEquals(openOf, all) || !closed.SequenceEqual(closedNow)) openLanes = closed.Count == 0 ? all
+                : all.Except(closed).Except(ClosedRoads.Into(all, closed, l => kinds.GetValueOrDefault(l) == LaneWays.Junction)).ToList();
+            (openOf, closedNow) = (all, closed);
+        }
+        return openLanes;
+    }
+
+    private readonly ShoulderDrive shoulder = new();
+    private readonly Evade evade = new();
+    private readonly ControlChannelDefinition evadeChannel = new() { Id = "CrossTraffic.Swerve", Timeout = 0.15f };
+    private readonly ControlChannelDefinition shoulderBlinker = new() { Id = "CrossTraffic.EmergencyLane", Timeout = 0.5f };
+    private float shoulderSide, evadeBrake, junctionWas = 999f;
+    private bool shoulderSteers, shoulderSignalled;
+    private int? signalWant;
+    private double signalAt = -100, steeredForYouAt = -100;
+    private bool evadeSteered;
+    private Vector3? ownSide;                     // your own lane beside you, while you are in the oncoming one
+    private double wrongLaneAt = -100, homeAt = -100, flippedAt = -100;
+
+    // Let go of the wheel for good: the game keeps the last steering it was sent.
+    private void LeaveShoulder()
+    {
+        if (evadeSteered) SendSteer(evadeChannel, 0f, 100f);
+        evadeSteered = shoulderSteers = false;
+        evade.Reset();
+        shoulder.Reset();
+        Rig.ShoulderLine = "";
+    }
+
+    // The emergency lane: stopping there with the route lost, passing a queue, and swerving onto it.
+    private LanePath? OnShoulder(List<Line> lines, GameTelemetryData data, Self me, Unit truck, float rigLength, List<Vector3[]> lanes, LanePath? lane, List<Vector3>? gps, double now)
+    {
+        bool active = shoulder.Active || evade.Active;
+        bool laneMode = (int)ApplicationState.Current.DrivingMode >= 1;
+        var right = new Vector3(-me.Forward.Z, 0, me.Forward.X);
+        // On it, or on the way, the lane is beside you: look it up from there.
+        bool wrong = !active && ownSide != null && FsdAwareness.Switches.WrongSide && Rig.Blinker(data) >= 0;
+        LanePath? own = active ? LanePath.Follow(lanes, me.Front - right * shoulderSide, me.Forward, 260f, gps: gps, way: WayOf)
+                      : wrong ? LanePath.Follow(lanes, ownSide!.Value, me.Forward, 260f, gps: gps, way: WayOf) : lane;
+        wrong &= own is { Against: false };
+        var road = own == null ? default : Shoulder.Ahead(own, stripsNear, 250f);
+        // Lost: something steered until a moment ago and you have not since. Driving by hand without a route is not lost.
+        if (routeNow || laneKeep.Now != LaneKeep.State.Off || shoulder.Active) steeredForYouAt = now;
+        bool lost = now - steeredForYouAt is > 1.5 and < 30 && youSteeredAt < steeredForYouAt && now - youSteeredAt > 3 && Allowed && laneMode && data.truckInt.gear >= 0
+                    && me.Speed > -0.3f && !data.truckBool.parkingBrake && !NearDestination && tollGuide.Now == TollGuide.State.Off;
+        if (!active && lost && road.Length < 40f && LanePath.Follow(lanes, me.Front + right * 4.5f, me.Forward, 260f, gps: gps, way: WayOf) is { Against: false } outer
+            && Shoulder.Ahead(outer, stripsNear, 250f) is { Length: > 40f } there) (own, road) = (outer, there);   // from the second lane, across the outer one
+
+        var sight = own == null ? new LaneSight(99f, 0f, 0f, 0f) : LaneSight.Of(own, me.Front, me.Forward, me.Speed);
+        if (own != null) shoulderSide = sight.Offset;
+        float nose = truck.Front - truck.Axle, heading = sight.Heading - nose * sight.Bend;
+        var cars = new List<NearCar>();
+        if (own != null)
+            foreach (var b in bodies)
+            {
+                Vector3 d = b.Position - me.Front;
+                float ahead = Vector3.Dot(d, me.Forward);
+                if (MathF.Abs(d.Y) > 6f || ahead is < -100f or > 200f) continue;
+                var spot = ahead > 5f ? own.Locate(b.Position) : null;
+                cars.Add(new NearCar(spot?.Along ?? ahead, spot?.Side ?? Vector3.Dot(d, right) + sight.Offset, Vector3.Dot(b.Velocity, me.Forward), b.Length));
+            }
+        bool kick = Rig.YourThrottle(data) > 0.9f, free = tollGuide.Now == TollGuide.State.Off && !Rig.PassingOpposite && wrongSide.Now == WrongSide.Phase.Idle;
+        bool auto = Allowed && laneMode;
+
+        var e = evade.Step(new EvadeView(now, FsdAwareness.Switches.Evade && free && !wrong && own != null && MathF.Abs(sight.Offset) < 8f, auto, steerHeld > (auto ? 0.5f : 0.15f) || kick,
+            me.Speed, wheelGain.Value, data.truckFloat.gameSteer, sight.Offset, heading, sight.Bend, nose, rigLength, road.Length, road.Across, road.Width, cars));
+        if (e.Note != null)
+        {
+            Rig.Report($"Cross traffic: {e.Note}");
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+            RecordNow("swerve");
+        }
+        if (e.Panel != null) lines.Insert(0, new Line(e.Panel, Red));
+        evadeBrake = e.Brake;
+        if (e.Active) SendSteer(evadeChannel, e.Steer, 100f);
+
+        var o = shoulder.Step(new ShoulderView(now, auto && free && desire.Now != TurnDesire.State.Going && push.Now == QueuePush.State.Idle && !evade.Active,
+            steerHeld > 0.5f || kick, me.Speed, own == null || MathF.Abs(sight.Offset) > 50f ? 99f : sight.Offset, heading, rigLength, road.Length, road.Across, road.Width, cars, lost,
+            path is { HasError: false, PlannedPath.Count: > 0 }, FsdAwareness.Switches.PullOver, FsdAwareness.Switches.JamLane && !LightsAhead(me.Front, me.Forward, 150f).Lit, junctionWas, e.Done, wrong, Rig.Blinker(data) > 0));
+        if (o.Home) homeAt = now;      // the blue line still runs on the other side for a while
+        shoulderSteers = o.Steers && own != null;
+        if (evadeSteered && !e.Active && !shoulderSteers) SendSteer(evadeChannel, 0f, 100f);   // the game keeps the last steering it was sent
+        evadeSteered = e.Active;
+        if (o.Pedal is > 0f and var hold) { brake = MathF.Max(brake, hold); why = "emergency lane"; }
+        else if (o.Pedal is < 0f and var go) (creep, creepWhy) = (MathF.Max(creep, -go), "emergency lane");
+        if (o.Panel != null) lines.Insert(0, new Line(o.Panel, o.Panel.StartsWith("STEER") ? Red : Amber));
+        if (o.Note != null)
+        {
+            Rig.Report($"Cross traffic: {o.Note}");
+            if (o.Panel?.StartsWith("STEER") == true || o.Note.Contains("pulling over") || o.Note.Contains("oncoming side")) AudioHandler.Current.Play(DefaultAudio.Warning);
+        }
+        if (o.Signal != null) signalWant = o.Signal;
+        if (signalWant is { } want)
+        {
+            int have = Rig.Blinker(data);
+            if (have == want || (want == 0 && !shoulderSignalled)) { if (want == 0) shoulderSignalled = false; signalWant = null; }
+            else if (now - signalAt > 1.5)
+            {
+                Indicator.Press(shoulderBlinker, want == 0 ? have : want);
+                (signalAt, shoulderSignalled) = (now, true);
+            }
+        }
+        Rig.ShoulderLine = "Emergency lane: " + shoulder.Status;
+        return shoulderSteers ? own!.Shifted(shoulder.OffsetAt) : null;
+    }
+
+    private LanePath? Desire(List<Line> lines, GameTelemetryData data, Self me, List<Vector3[]> lanes, int blink, double now)
+    {
+        double pressed = OutputWatch.SinceStalk;
+        bool its = PathfindingLink.Its();
+        var (given, cancelled) = signals.Step(blink, pressed, its);
+        // Written down each time, so a signal taken for the wrong one's can be traced.
+        if (blink != 0 && blink != blinkTold)
+            Rig.Report($"Cross traffic: signal {(blink < 0 ? "left" : "right")}: " + (given != 0 ? "yours" : its ? "Pathfinding's" : $"pressed by ETS2LA or a plugin {pressed:F1} s ago"));
+        blinkTold = blink;
+        bool laneMode = (int)ApplicationState.Current.DrivingMode >= 1;
+        bool on = FsdAwareness.Switches.TurnDesire && Allowed && laneMode && learner.GainAt(me.Speed) != null && !Rig.PassingOpposite
+                  && tollGuide.Now == TollGuide.State.Off && push.Now == QueuePush.State.Idle && wrongSide.Now == WrongSide.Phase.Idle && me.Speed > -0.5f && !shoulder.Active && !evade.Active;
+        int side = given != 0 ? given : desire.Side;
+        bool free = !(side < 0 ? Rig.OncomingLeft : Rig.OncomingRight) && !Rig.Occupied(Rig.Read(data), me.Speed, side);
+        var r = desire.Step(new DesireView(now, on, steerHeld > 0.5f, given, cancelled, me.Speed, me.Front, me.Forward, free,
+            (s, within, over) => LanePath.Turning(lanes, me.Front, me.Forward, 220f, s, within, over, WayOf),
+            blink == side || (blink == -side && given == 0), routeChanging || now - wrongLaneAt < 0.5, p => routeNow && TurnDesire.Shared(p, routePoints, GpsAhead(me.Front))));
+        if (r.SignalOff && blink == desire.Side) Indicator.Press(desireChannel, blink);
+        // Pathfinding flipped your signal over (21 Dec 23:48:40): put it back, once, so that what you see is what it does.
+        else if (desire.Now == TurnDesire.State.Going && blink == -desire.Side && given == 0 && desire.Exit > 5f && now - flippedAt > 8)
+        {
+            flippedAt = now;
+            Indicator.Press(desireChannel, desire.Side);
+        }
+        if (r.Limit < 900f && BendSpeed.Brake(me.Speed, r.Limit) is > 0f and var slow)
+        {
+            brake = MathF.Max(brake, slow);
+            why = $"slowing to {r.Limit * 3.6f:F0} km/h for the turn you asked for";
+        }
+        if (r.Panel != null) lines.Insert(0, new Line(r.Panel, r.Panel.StartsWith("STEER") ? Red : Green));
+        if (r.Note != null)
+        {
+            Rig.Report($"Cross traffic: {r.Note}");
+            if (r.Panel?.StartsWith("STEER") == true) AudioHandler.Current.Play(DefaultAudio.Warning);
+        }
+        Rig.DesireLine = "Turn desire: " + (FsdAwareness.Switches.TurnDesire ? desire.Status : "switched off");
+        return r.Path;
+    }
+
+    // Whether the blue line is one to leave for the green one just now.
+    private bool Distrust(PlannedPathData planned, List<RoutePoint>? sampled, Unit truck, float speed, double now)
+    {
+        bool bad = false;
+        try
+        {
+            if (FsdAwareness.Switches.GreenFirst && Allowed && sampled is { Count: > 3 } && !Rig.PassingOpposite && tollGuide.Now == TollGuide.State.Off)
+            {
+                var f = Ahead2(truck);
+                var front = truck.Origin + new Vector3(f.X, 0, f.Y) * truck.Front;
+                var ahead = sampled.Where(p => p.Distance >= truck.Front).Select(p => new Vector2(p.Position.X, p.Position.Z)).ToList();
+                // A lane change under way or planned moves over on its own: the bare line jumps there, the steering does not.
+                bool changing = planned.PlannedPath.Take(2).Any(i => i.targetLaneIndex != 0);
+                float? jump = changing ? null : BendSpeed.Jump(ahead, speed * 1.5f);
+                float off = LanePath.ToLine(sampled.Select(p => p.Position).ToList(), front);
+                bool moved = now - desire.DoneAt < 12 || now - pushedAt < 12 || now - homeAt < 25;
+                wallAhead = null;
+                closedAhead = speed > ClosedRoads.Fastest ? null : ClosedRoads.Ahead(sampled.Select(p => (p.Position, p.Distance - truck.Front)).ToList(), closedNow, MathF.Max(45f, speed * 4f));
+                // A wall the game has put across it, straight from the map files: that is no guess, at any speed.
+                var way = sampled.Where(p => p.Distance >= truck.Front).Select(p => p.Position).ToList();
+                // Seen for half a second, though: the route can point anywhere for a moment.
+                float? wall = Autonomy.Walls.Now.Across(way, MathF.Max(60f, speed * 7f));
+                if (wall == null) wallSince = -1; else if (wallSince < 0) wallSince = now;
+                if (wall is { } w && now - wallSince > 0.5 && w < (closedAhead ?? float.MaxValue)) closedAhead = wallAhead = w;
+                bad = trust.Bad(now, speed, jump, off, moved && !changing, MathF.Abs(LaneSight.Of(seen.Lane, front, new Vector3(f.X, 0, f.Y), speed).Offset) < 1.5f,
+                                closedAhead is { } shut && seen.Lane != null && LaneSight.Length(seen.Lane) > shut + 12f ? shut : null);
+            }
+        }
+        catch { } // the path can change under us
+        if (bad != distrusted)
+        {
+            distrusted = bad;
+            Rig.Report(bad ? $"Cross traffic: green line first: {trust.Why}" : "Cross traffic: green line first: over, blue line again");
+        }
+        return bad;
+    }
+
+    // Oncoming cars pass on your kerb side: you are on the other direction's road. Slow, and call you.
+    private void AgainstTraffic(List<Line> lines, GameTelemetryData data, float speed)
+    {
+        double now = clock.Elapsed.TotalSeconds;
+        if (!wrongWay.Step(now) || !FsdAwareness.Switches.WrongSide || Rig.PassingOpposite) return;
+        lines.Insert(0, new Line("WRONG WAY: oncoming traffic passes on your kerb side. Take over", Red));
+        if (now - wrongWayAt > 6)
+        {
+            wrongWayAt = now;
+            Rig.Report($"Cross traffic: driving against the traffic at {speed * 3.6f:F0} km/h: slowing down, take over");
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+        }
+        if (!Allowed || speed < WrongWay.Slow || Rig.YourThrottle(data) > 0.9f) return;
+        brake = MathF.Max(brake, Math.Clamp(0.08f + (speed - WrongWay.Slow) * 0.02f, 0.08f, 0.3f));
+        why = "driving against the traffic";
+    }
+
+    // An exit or a bend too tight for the speed: slow down for it in time (20 Dec 14:00:10, an exit taken at 170 km/h).
+    // What the autonomy part wants from the pedals: its speed for a tight spot, a green light, the way into a yard.
+    private void Obey(List<Line> lines, GameTelemetryData data, float speed, float front)
+    {
+        if (!Allowed || Rig.YourThrottle(data) > 0.9f || speed < -0.3f) return;
+        if (ExitCoach.Ease > brake) (brake, why) = (ExitCoach.Ease, "a little slower, for a gap into the lane your exit needs");
+        var wish = Wish.Now;
+        if (!wish.Fresh(Wheel.Time)) return;
+        float pedal = Wish.Pedal(speed, wish.Cap, wish.Hold, wish.StopIn, wish.End);
+        if (pedal > brake) { brake = pedal; why = wish.Why; }
+        else if (pedal < 0f && brake <= 0f && !SomethingJustAhead(data, front)) (creep, creepWhy) = (MathF.Max(creep, -pedal), wish.Why);
+    }
+
+    private void SlowForBends(List<Line> lines, GameTelemetryData data, Unit truck, PlannedPathData? planned, float speed)
+    {
+        double now = clock.Elapsed.TotalSeconds;
+        if (!FsdAwareness.Switches.BendSpeed || speed < 50f / 3.6f || desire.Now == TurnDesire.State.Going) { bendLimit = bendBefore = 999f; return; }
+        if (now - bendAt >= 0.3)
+        {
+            bendAt = now;
+            var ahead = new List<Vector2>();
+            if (planned is { HasError: false, PlannedPath.Count: > 0 } && !distrusted)
+            {
+                float here = planned.GetFactorForPoint(truck.Origin) * planned.TotalLength;
+                for (float s = truck.Front; s <= 400f && here + s < planned.TotalLength; s += 5f)
+                    try
+                    {
+                        if (planned.InterpolateDist(here + s, affectLaneChange: false) is { } p) ahead.Add(new Vector2(p.Position.X, p.Position.Z));
+                    }
+                    catch { break; }
+            }
+            else if (laneKeep.Now == LaneKeep.State.On && seen.Lane is { } green)
+                ahead = green.Points.Select(p => new Vector2(p.X, p.Z)).ToList();
+            float fresh = BendSpeed.Limit(ahead, 4.5f, 2.5f);
+            // Seen twice running, so one odd reading of the route does nothing.
+            bendLimit = MathF.Max(fresh, bendBefore);
+            bendBefore = fresh;
+        }
+        float slow = BendSpeed.Brake(speed, bendLimit);
+        if (slow <= 0f) return;
+        lines.Insert(0, new Line($"TOO FAST for the bend ahead: {bendLimit * 3.6f:F0} km/h", Amber));
+        if (now - bendWarnedAt > 15)
+        {
+            bendWarnedAt = now;
+            Rig.Report($"Cross traffic: {speed * 3.6f:F0} km/h is too fast for the bend ahead, {bendLimit * 3.6f:F0} would do");
+            if (speed > bendLimit + 5f) AudioHandler.Current.Play(DefaultAudio.SoftWarning);
+        }
+        if (!Allowed || Rig.YourThrottle(data) > 0.9f) return;
+        brake = MathF.Max(brake, slow);
+        why = $"slowing to {bendLimit * 3.6f:F0} km/h for a bend ahead";
+    }
+
+    private void KeepLane(List<Line> lines, GameTelemetryData data, List<Unit> rig, PlannedPathData? planned, List<RoutePoint>? sampled, float speed)
+    {
+        Unit truck = rig[0];
+        double now = clock.Elapsed.TotalSeconds;
         bool route = planned is { HasError: false, PlannedPath.Count: > 0 };
+        bool nobody = Nobody(data, truck, sampled, speed, now);
+        if (nobody) route = false;                                  // it is there, but nobody follows it
         if (route) routeSeenAt = now;
+        bool going = desire.Now == TurnDesire.State.Going || shoulderSteers;
+        closedAhead = wallAhead = null;
+        if (route && (going || Distrust(planned!, sampled, truck, speed, now))) route = false;
+        if (closedAhead is { } shut && !distrusted)
+        {
+            lines.Insert(0, new Line($"CLOSED ROAD in {shut:F0} m on the route: steer yourself", Red));
+            if (now - closedToldAt > 20)
+            {
+                closedToldAt = now;
+                Rig.Report($"Cross traffic: the route goes into a closed road in {shut:F0} m and there is no other green line: slowing down, steer yourself");
+                AudioHandler.Current.Play(DefaultAudio.Warning);
+            }
+            if (Allowed && Rig.YourThrottle(data) < 0.9f && BendSpeed.Brake(speed, 15f / 3.6f) is > 0f and var ease) { brake = MathF.Max(brake, ease); why = "closed road ahead"; }
+            // In front of a wall it stands, whatever anybody else thinks of the way. From road speed it eases off first, as above.
+            if (wallAhead is { } solid && speed < 52f / 3.6f && Allowed && Rig.YourThrottle(data) < 0.9f && solid < 4f + speed * speed / 4f + speed * 0.5f)
+                (brake, why) = (MathF.Max(brake, speed < 0.5f ? 0.2f : Math.Clamp(speed * speed / (2f * MathF.Max(solid - 2.5f, 0.8f)) / 6f, 0.15f, 1f)), "wall across the road");
+        }
+        routeNow = route;
+        routePoints = sampled?.Select(p => p.Position).ToList();
+        try { routeChanging = planned != null && planned.PlannedPath.Take(1).Any(i => i.targetLaneIndex != 0); }
+        catch { } // the path can change under us
         float curvature = turning.Rate / MathF.Max(speed, 1f);
         if (route) learner.Seen(now, curvature, speed);
+        wheelGain.Seen(now, speed, data.truckFloat.gameSteer, curvature);
 
-        var lane = seen.Lane;
         float angle = truck.Heading * MathF.Tau;
         var forward = new Vector3(-MathF.Sin(angle), 0, -MathF.Cos(angle));
         var front = truck.Origin + forward * truck.Front;
-        float offset = 99f, heading = 1f, bend = 0f, left = 0f;
-        if (lane != null && lane.Locate(front) is { } here)
-        {
-            offset = here.Side;
-            var f2 = new Vector2(forward.X, forward.Z);
-            heading = MathF.Atan2(f2.X * here.Direction.Y - f2.Y * here.Direction.X, Vector2.Dot(f2, here.Direction));
-            float length = 0f;
-            for (int i = 0; i + 1 < lane.Points.Count; i++)
-                length += Vector2.Distance(new(lane.Points[i].X, lane.Points[i].Z), new(lane.Points[i + 1].X, lane.Points[i + 1].Z));
-            left = length - here.Along;
-            // How the lane bends over the next 30 m, right positive like the heading above.
-            var (_, d1) = lane.At(here.Along);
-            var (_, d2) = lane.At(here.Along + 30f);
-            bend = MathF.Atan2(d1.X * d2.Y - d1.Y * d2.X, Vector2.Dot(d1, d2)) / 30f;
-        }
+        aloneLine = nobody && seen.Lane == null ? AloneLine(front, forward, sampled, speed) : null;
+        var lane = seen.Lane ?? aloneLine;
+        var (offset, heading, bend, left) = Rig.Sight = LaneSight.Of(lane, front, forward, speed);
+        Rig.LaneAssistAsks = Asked(now) ?? 0f;
+        // Read at the bumper, the line always points further into a bend than the truck should: the truck turns about its rear axle,
+        // and the nose swings out ahead of it. Uncorrected it ran 1.4 m inside a 120 m bend for 6 s, along the barrier (21 Dec 23:58:05).
+        heading -= (truck.Front - truck.Axle) * bend;
         bool laneMode = (int)ApplicationState.Current.DrivingMode >= 1; // as lane assist checks it
         // Your indicator with the route gone (in the wrong lane, turning): the green line moves over
         // into that lane, and lane keep may take you there, however long the route has been gone.
         int blinkNow = Rig.Blinker(data);
-        if (blinkNow != 0 && blinkNow != keepBlink && !route) { laneKeep.Rearm(); keepBlinkAt = now; }
+        if (blinkNow != 0 && blinkNow != keepBlink && !route && !going) { laneKeep.Rearm(); keepBlinkAt = now; }
         keepBlink = blinkNow;
         double sinceRoute = blinkNow != 0 && now - keepBlinkAt < 10 ? Math.Min(now - routeSeenAt, now - keepBlinkAt) : now - routeSeenAt;
-        var r = laneKeep.Step(new KeepView(now, Allowed && tollGuide.Now == TollGuide.State.Off, laneMode, route, sinceRoute, speed, offset, heading,
-                                           bend, left, curvature, learner.GainAt(speed)));
-        if (r.Steer is float steer)
-        {
-            _ = GameOutput.Current;
-            Events.Current.Publish<ControlEvent>(GameOutput.Current.EventString, new ControlEvent
-            {
-                ChannelDefinition = steerChannel,
-                Properties = new ControlProperties(),
-                Variables = new ControlVariables { steering = steer },
-            });
-        }
+        if (lane != null) swing.Passed(lane, front);
+        // Below 40 km/h the whole rig is planned along the line, trailer included.
+        SwingPlan? plan = !route && lane != null && Allowed && laneMode && data.truckInt.gear >= 0 && speed > -0.3f && speed < Swing.Fastest + (swinging ? 1f : 0f)
+            ? PlanRig(lane, rig, front, forward, speed, data.truckFloat.gameSteer) : null;
+        swinging = plan != null;
+        if (steerHeld > 0.4f) youSteeredAt = now;
+        if (plan == null) swing.Reset();
+        if (evade.Active) { wasGoing = false; return; }       // that one has the wheel
+        if (going && !wasGoing) laneKeep.Rearm();
+        wasGoing = going;
+        var r = laneKeep.Step(new KeepView(now, Allowed && !Outranked(Hand.QueuePush) && tollGuide.Now == TollGuide.State.Off && wrongSide.Now == WrongSide.Phase.Idle, laneMode, route, sinceRoute, speed, offset, heading,
+                                           bend, left, curvature, plan != null || nobody ? wheelGain.Value : GainAt(speed), data.truckFloat.gameSteer, plan?.Curvature, gpsLine.Line != null && !NearDestination && !data.truckBool.parkingBrake && now - youSteeredAt > 3, nobody, going));
+        if (nobody && laneKeep.Now == LaneKeep.State.On) r = MindAlone(data, r, offset, speed, now);
+        if (plan is { } swung && laneKeep.Now == LaneKeep.State.On) MindTrailer(lines, data, swung, speed);
+        if (going && r.Panel?.StartsWith("LANE KEEP") == true) r = r with { Panel = null };   // its own line says more
+        else if (distrusted && r.Panel?.StartsWith("LANE KEEP") == true) r = r with { Panel = "GREEN LINE: " + trust.Why };
+        if (r.Steer is float steer) SendSteer(steerChannel, steer, r.Weight); // the green line decides, not what is left of lane assist
         if (r.Panel != null) lines.Insert(0, new Line(r.Panel, r.Panel.StartsWith("STEER") ? Red : Amber));
         if (r.Note != null)
         {
             Rig.Report($"Cross traffic: {r.Note}");
             if (r.Panel?.StartsWith("STEER") == true) AudioHandler.Current.Play(DefaultAudio.Warning);
         }
+    }
+
+    private readonly Alone alone = new();
+    private double askedLast = -100;        // lane assist's last word that was not 0
+    private LanePath? aloneLine;            // the way back to the road while nobody steers and you are not in a lane
+
+    private bool Nobody(GameTelemetryData data, Unit truck, List<RoutePoint>? sampled, float speed, double now)
+    {
+        var f = Ahead2(truck);
+        var front = truck.Origin + new Vector3(f.X, 0, f.Y) * truck.Front;
+        float blue = sampled is { Count: > 1 } ? LanePath.ToLine(sampled.Select(p => p.Position).ToList(), front) : 99f;
+        bool other = evade.Active || shoulder.Active || desire.Now == TurnDesire.State.Going || push.Now != QueuePush.State.Idle || tollGuide.Now != TollGuide.State.Off
+                     || wrongSide.Now != WrongSide.Phase.Idle || Wheel.Shared.Now(Wheel.Time) is Hand.Arrival or Hand.TightFit;
+        string? note = alone.Step(new Alone.View(now, FsdAwareness.Switches.SteerGuard && Allowed && (int)ApplicationState.Current.DrivingMode >= 1 && data.truckInt.gear >= 0, speed,
+            Asked(now), !alone.Now && laneKeep.Now == LaneKeep.State.On, steerHeld > 0.3f || (alone.Now && Rig.YourThrottle(data) > 0.9f && speed < 8f), other, blue, SteerGuard.Cap(speed, wheelGain.Value, SteerGuard.CalmLateral), askedLast));
+        if (note != null) Rig.Report($"Cross traffic: {note}");
+        return alone.Now;
+    }
+
+    // Beside the road or between two lanes: the nearest lane that can be reached, else the blue line itself.
+    private LanePath? AloneLine(Vector3 front, Vector3 forward, List<RoutePoint>? sampled, float speed)
+    {
+        // The one already on the way to, as long as it leads on.
+        if (aloneLine != null && LaneSight.Of(aloneLine, front, forward, speed) is { Offset: < LaneKeep.FarAlone and > -LaneKeep.FarAlone, Left: > 60f }) return aloneLine;
+        var scene = Autonomy.Scenery.Latest;
+        // A rail between here and there: another road. Looked at a little ahead as well, where the truck would cross.
+        bool Free(Vector3 at)
+        {
+            if (scene == null) return true;
+            Vector2 a = new(front.X, front.Z), to = new Vector2(at.X, at.Z) - a, f = new(forward.X, forward.Z);
+            float far = to.Length();
+            if (far < 1.5f) return true;
+            for (float ahead = 0f; ahead <= 40f; ahead += 10f)
+                if (scene.Field.Ray(a + f * ahead + to / far * 1.3f, to / far, front.Y + 0.6f, far - 1.3f) != null) return false;
+            return true;
+        }
+        return LanePath.Nearest(lanesOpen, front, forward, 220f, 6.5f, gpsLine.Line, WayOf, Free)
+               ?? (sampled != null && LanePath.ToLine(sampled.Select(p => p.Position).ToList(), front) < 6f ? LanePath.Along(sampled.Select(p => p.Position)) : null);
+    }
+
+    // Back to the lane at a speed at which that is easy, and no faster than 80 while ETS2LA has not taken over again.
+    private KeepOut MindAlone(GameTelemetryData data, KeepOut r, float offset, float speed, double now)
+    {
+        float most = MathF.Abs(offset) > 1.2f ? 70f / 3.6f : now - alone.Since > 4 ? 80f / 3.6f : 999f;
+        if (speed > most && Rig.YourThrottle(data) < 0.9f && brake < 0.1f) (brake, creep, why) = (0.1f, 0f, "nobody else is steering");
+        if (r.Panel?.StartsWith("LANE KEEP") != true) return r;
+        return r with { Panel = MathF.Abs(offset) > 1.2f ? $"ETS2LA STOPPED STEERING: back to the lane, {MathF.Abs(offset):F1} m to the {(offset > 0f ? "left" : "right")}" : "ETS2LA STOPPED STEERING: following the map lane" };
     }
 
     private readonly QueuePush push = new();
@@ -490,8 +1102,8 @@ public class CrossTrafficPlugin : Feature
         string youWhy = steerHeld > 0.5f ? $"steering input {data.truckFloat.userSteer:+0.0;-0.0} held for {steerHeld:F1} s"
                       : pedalHeld ? $"pedal {pedal:F1}, truck's own {data.truckFloat.gameThrottle:F1}" : "";
 
-        var r = push.Step(new PushView(now, Allowed, FsdAwareness.Switches.QueuePush && tollGuide.Now == TollGuide.State.Off, speed,
-                                       learner.GainAt(speed), youAct, rigLength, offset, heading, bend, cars, junctionAhead,
+        var r = push.Step(new PushView(now, Allowed, FsdAwareness.Switches.QueuePush && !Outranked(Hand.QueuePush) && tollGuide.Now == TollGuide.State.Off && desire.Now != TurnDesire.State.Going && !shoulder.Active && !evade.Active, speed,
+                                       GainAt(speed), youAct, rigLength, offset, heading, bend, cars, junctionAhead,
                                        LightsAhead(bumper, forward, 100f).Lit));
         if (r.Steer is float s)
         {
@@ -500,8 +1112,9 @@ public class CrossTrafficPlugin : Feature
         if (r.Owns)
         {
             if (r.Pedal > 0f) { brake = MathF.Max(brake, r.Pedal); why = "queue push"; }
-            else if (r.Pedal < 0f && brake <= 0f) creep = MathF.Max(creep, -r.Pedal);
+            else if (r.Pedal < 0f && brake <= 0f) (creep, creepWhy) = (MathF.Max(creep, -r.Pedal), "queue push");
         }
+        if (push.Now != QueuePush.State.Idle) pushedAt = now;
         if (r.Panel != null) lines.Insert(0, new Line(r.Panel, Amber));
         if (r.Note != null) Rig.Report($"Cross traffic: {r.Note}");
         Rig.PushLine = "Queue push: " + push.Status + (youAct && youWhy.Length > 0 ? $" ({youWhy})" : "");
@@ -517,26 +1130,18 @@ public class CrossTrafficPlugin : Feature
         float angle = truck.Heading * MathF.Tau;
         var forward = new Vector3(-MathF.Sin(angle), 0, -MathF.Cos(angle));
         Vector3 front = truck.Origin + forward * truck.Front;
-        float offset = 99f, heading = 0f, bend = 0f;
-        if (seen.Lane is { } lane && lane.Locate(front) is { } here)
-        {
-            offset = here.Side;
-            var f2 = new Vector2(forward.X, forward.Z);
-            heading = MathF.Atan2(f2.X * here.Direction.Y - f2.Y * here.Direction.X, Vector2.Dot(f2, here.Direction));
-            var (_, d1) = lane.At(here.Along);
-            var (_, d2) = lane.At(here.Along + 30f);
-            bend = MathF.Atan2(d1.X * d2.Y - d1.Y * d2.X, Vector2.Dot(d1, d2)) / 30f;
-        }
+        var (offset, heading, bend, _) = LaneSight.Of(seen.Lane ?? aloneLine, front, forward, speed);
         bool steering = Allowed && (int)ApplicationState.Current.DrivingMode >= 1; // the assists steer
-        bool busy = wrongSide.Now != WrongSide.Phase.Idle || laneKeep.Now != LaneKeep.State.Off || push.Now != QueuePush.State.Idle || tollGuide.Now != TollGuide.State.Off;
+        bool busy = Outranked(Hand.SteerGuard) || desire.Now == TurnDesire.State.Going || wrongSide.Now != WrongSide.Phase.Idle || laneKeep.Now != LaneKeep.State.Off || push.Now != QueuePush.State.Idle || tollGuide.Now != TollGuide.State.Off;
         // Held, not a blip: the steering input read exactly +-1 in short bursts (1164 FSD frames since 12 Dec) with nobody steering.
         bool youAct = steerHeld > 0.3f;
         var r = steerGuard.Step(new GuardView(now, FsdAwareness.Switches.SteerGuard, steering, busy, youAct, speed,
-                                              data.truckFloat.gameSteer, learner.GainAt(speed), offset, heading, bend));
+                                              data.truckFloat.gameSteer, GainAt(speed), offset, heading, bend, Asked(now), alone.Now));
+        if (r.Steer == null && r.Note != null) Wheel.Shared.Leave(Hand.SteerGuard, Wheel.Time);   // whoever is next need not wait
         if (r.Steer is float s) SendSteer(guardChannel, s, 100f); // above lane assist (weight 1)
-        if (r.Owns)
+        if (r.Pedal > brake)
         {
-            brake = MathF.Max(brake, r.Pedal);
+            brake = r.Pedal;
             creep = 0f;
             why = "steering limiter";
         }
@@ -544,7 +1149,7 @@ public class CrossTrafficPlugin : Feature
         if (r.Note != null)
         {
             Rig.Report($"Cross traffic: {r.Note}");
-            if (steerGuard.Now == SteerGuard.State.Holding) AudioHandler.Current.Play(DefaultAudio.Warning);
+            if (r.Pedal > 0f) AudioHandler.Current.Play(DefaultAudio.Warning); // not for a jerk caught in passing
         }
         Rig.GuardLine = "Steering limiter: " + steerGuard.Status
                         + (youAct && steerGuard.Now == SteerGuard.State.Idle ? $" (steering input {data.truckFloat.userSteer:+0.0;-0.0} held for {steerHeld:F1} s)" : "");
@@ -628,10 +1233,14 @@ public class CrossTrafficPlugin : Feature
             {
                 List<Vector3[]> lanes = LanesNear(bumper);
                 var over = RoadHelp.OverLine(lanes.Where(centres.ContainsKey).Select(l => (l, centres[l])), bumper, forward);
-                if (over is { Left: >= WrongSide.Over } o)
+                Vector3? homeAt = over is { Left: >= WrongSide.Over } o ? o.Home
+                    // The map may call this lane yours; a stopped car facing you in it says otherwise. Not at lights, junctions or booths.
+                    : cars.Any(k => k.Facing && k.Ahead is > -3f and < 12f && MathF.Abs(k.Right) < 2.4f) && junctionAhead > 30f && gateLine == null
+                      && !LightsAhead(bumper, forward, 60f).Lit ? LaneWays.NextRight(lanes, bumper, forward, WayOf) : null;
+                if (homeAt is { } h)
                 {
-                    wrongHome = LanePath.Follow(lanes, o.Home, forward, 80f);
-                    wrongLine = (new Vector2(o.Home.X, o.Home.Z), facingAlong);
+                    wrongHome = LanePath.Follow(lanes, h, forward, 80f);
+                    wrongLine = (new Vector2(h.X, h.Z), facingAlong);
                 }
             }
         }
@@ -652,10 +1261,11 @@ public class CrossTrafficPlugin : Feature
         bool pressing = Rig.YourThrottle(data) > 0.6f;
         if (!pressing) wrongPressSince = -1; else if (wrongPressSince < 0) wrongPressSince = now;
         bool youAct = steerHeld > 1.2f || (pressing && now - wrongPressSince >= 0.5);
-        bool busy = laneKeep.Now != LaneKeep.State.Off || push.Now != QueuePush.State.Idle || tollGuide.Now != TollGuide.State.Off
+        // Lane keep along the oncoming lane is no reason to stay there (22 Dec 00:56:57: it kept this from starting).
+        bool busy = desire.Now == TurnDesire.State.Going || (laneKeep.Now != LaneKeep.State.Off && !(offset < -WrongSide.Over)) || shoulder.Active || push.Now != QueuePush.State.Idle || tollGuide.Now != TollGuide.State.Off
                     || (recovery.Now != Recovery.Phase.Idle && wrongSide.Now != WrongSide.Phase.Backing);
         var w = wrongSide.Step(new WrongView(now, FsdAwareness.Switches.WrongSide, Allowed, busy, youAct, speed, data.truckInt.gear,
-            learner.GainAt(MathF.Max(speed, 2f)), offset, heading, hitNow, Geometry.RigLength(rig), bumper.X, bumper.Z, cars,
+            GainAt(MathF.Max(speed, 2f)), offset, heading, hitNow, Geometry.RigLength(rig), bumper.X, bumper.Z, cars,
             wrongSide.Now == WrongSide.Phase.Backing && recovery.Now != Recovery.Phase.Idle,
             recovery.Now == Recovery.Phase.Held));
         Rig.WrongLine = "Wrong side: " + wrongSide.Status;
@@ -718,6 +1328,7 @@ public class CrossTrafficPlugin : Feature
             behind = MathF.Min(behind, MathF.Max(gap, 0f));
             if (gap < 40f && Vector3.Dot(b.Velocity, lastForward) > 1.5f) approaching = true;
         }
+        (freeBehind, comingBehind) = (behind, approaching);
         bool straight = rig.All(u => MathF.Abs(MathF.IEEERemainder(u.Heading - truck.Heading, 1f)) * 360f < 10f);
 
         var r = recovery.Step(new Stuck(now, Allowed, speed, data.truckInt.gear, Rig.YourThrottle(data) > 0.9f, truck.Origin,
@@ -810,7 +1421,7 @@ public class CrossTrafficPlugin : Feature
         // alone you steer, route or none.
         bool steered = (int)ApplicationState.Current.DrivingMode >= 1;
         var r = routeHold.Step(new HoldView(clock.Elapsed.TotalSeconds, Allowed && steered, route, routeAt >= 0, speed,
-            laneKeep.Now == LaneKeep.State.On, tollGuide.Now != TollGuide.State.Off,
+            laneKeep.Now == LaneKeep.State.On, tollGuide.Now != TollGuide.State.Off || Wheel.Shared.Now(Wheel.Time) is Hand.Arrival or Hand.TightFit,
             MathF.Abs(data.truckFloat.userSteer) > 0.15f, Rig.YourThrottle(data) > 0.9f));
         if (r.Brake > brake)
         {
@@ -885,7 +1496,7 @@ public class CrossTrafficPlugin : Feature
                 bool better = g.Fit < cur.Fit;
                 // Two arms in your lane, one up and one down (12 Dec 02:29: the game listed a closed arm 1.6 m before an
                 // open one and the truck hit the closed one at 38 km/h): stop for the one that is down.
-                if (MathF.Abs(g.Fit - cur.Fit) <= 1f && (cur.Light.state == 3) != (g.Light.state == 3)) better = cur.Light.state == 3;
+                if (MathF.Abs(g.Fit - cur.Fit) <= 1f && (Toll.State(cur.Light.state) == 3) != (Toll.State(g.Light.state) == 3)) better = Toll.State(cur.Light.state) == 3;
                 if (better) rows[^1] = g;
                 continue;
             }
@@ -893,13 +1504,14 @@ public class CrossTrafficPlugin : Feature
         }
         if (rows.Count > 0)
         {
-            var pick = rows.FirstOrDefault(r => r.Light.state != 3 && r.Away < rows[0].Away + 80f);
+            var pick = rows.FirstOrDefault(r => Toll.State(r.Light.state) != 3 && r.Away < rows[0].Away + 80f);
             if (pick.Light == null) pick = rows[0];
             (distance, gate, middle, across) = (pick.Away, pick.Light, pick.Centre, pick.Sideways);
         }
 
+        int gateState = gate == null ? 3 : Toll.State(gate.state);
         toll.Inch = !NearDestination; // a company's gate does not take Enter: do not creep into it
-        var (amount, press) = toll.Step(clock.Elapsed.TotalSeconds, distance, gate?.state ?? 3, gate?.time_remaining ?? 0f,
+        var (amount, press) = toll.Step(clock.Elapsed.TotalSeconds, distance, gateState, gate?.time_remaining ?? 0f,
                                         Rig.Speed(data), Allowed, TollThrottleHeld(Rig.YourThrottle(data) > 0.5f),
                                         bodies.Any(b => Vector3.Dot(b.Position - truck.Origin, forward) - truck.Front is > -1f and < 12f
                                                         && MathF.Abs(Vector3.Dot(b.Position - truck.Origin, right)) < 2.2f));
@@ -908,7 +1520,7 @@ public class CrossTrafficPlugin : Feature
             brake = MathF.Max(brake, amount);
             why = $"barrier {distance:F0} m ahead";
         }
-        else if (amount < 0f) creep = -amount;
+        else if (amount < 0f) (creep, creepWhy) = (-amount, $"driving up to the barrier, {distance:F0} m");
 
         // Written down whenever the barrier changes, so a bad stop can be traced.
         string seen = gate == null ? "" : $"{gate.id}:{gate.state}";
@@ -936,12 +1548,19 @@ public class CrossTrafficPlugin : Feature
                 Rig.Report("Cross traffic: barrier still down, even this close: press Enter yourself");
             }
         }
+        if (toll.GaveUp && gate != null && clock.Elapsed.TotalSeconds - tollNagAt > 30)
+        {
+            tollNagAt = clock.Elapsed.TotalSeconds;
+            AudioHandler.Current.Play(DefaultAudio.Warning);
+            Rig.Report($"Cross traffic: this barrier does not open ({tollTries} presses, from 5 m before it to {-Toll.Farthest:F1} m past): holding the truck, drive on yourself");
+        }
+        if (toll.GaveUp) lines.Insert(0, new Line("BARRIER DOES NOT OPEN: drive on yourself", Red));
         if (toll.StopAt != tollStopAt)
         {
             if (toll.StopAt < tollStopAt) Rig.Report($"Cross traffic: barrier still down after Enter: inching closer, to {toll.StopAt:F1} m");
             tollStopAt = toll.StopAt;
         }
-        if (gate == null || gate.state >= 2)
+        if (gate == null || gateState >= 2)
         {
             if (tollTries > 0 && gate != null) Rig.Report($"Cross traffic: barrier lifting after {tollTries} press(es), {distance:F1} m from it");
             tollTries = tollAtEnd = 0;
@@ -953,9 +1572,9 @@ public class CrossTrafficPlugin : Feature
             gateLine = null;
             return;
         }
-        bool open = gate.state == 3;
+        bool open = gateState == 3;
         lines.Add(new Line(open ? "Barrier open"
-                         : gate.state == 2 ? $"Barrier lifting: {gate.time_remaining:F0} s"
+                         : gateState == 2 ? $"Barrier lifting: {gate.time_remaining:F0} s"
                          : $"Barrier closed, {distance:F0} m", open ? Green : Amber));
         middle.Y = truck.Origin.Y + 0.3f;
         gateColor = open ? 0x30FF30FF : 0xFF2020FF;
@@ -1111,6 +1730,22 @@ public class CrossTrafficPlugin : Feature
         });
     }
 
+    // Whatever of ours had the wheel: back to the middle, the game keeps the last steering it was sent.
+    private void WheelBack()
+    {
+        var hand = Wheel.Shared.Now(Wheel.Time);
+        if (hand is Hand.None or Hand.Arrival or Hand.TightFit) return;
+        Wheel.Shared.Leave(hand, Wheel.Time);
+        Events.Current.Publish<ControlEvent>(GameOutput.Current.EventString, new ControlEvent
+        {
+            ChannelDefinition = steerChannel,
+            Properties = new ControlProperties { Weight = 100f },
+            Variables = new ControlVariables { steering = 0f },
+        });
+    }
+
+    protected override void Failing() { LetGo(); WheelBack(); }
+
     private void LetGo()
     {
         if (!wasBraking) return;
@@ -1147,23 +1782,39 @@ public class CrossTrafficPlugin : Feature
         var me = new Self(truck.Origin + forward * truck.Front, forward, speed, turning.Rate, climbing.Rate);
         bool reversing = data.truckInt.gear < 0 || speed < 0f;
 
-        List<Vector3[]> lanes = LanesNear(me.Front);
+        List<Vector3[]> allLanes = LanesNear(me.Front);
         // With the route gone and your indicator on, the green line moves over into that lane,
         // over about a second of driving: it is usually the last moment. The GPS picks the branch at forks.
         var gps = GpsAhead(me.Front);
+        List<Vector3[]> lanes = lanesOpen = OpenLanes(allLanes, me.Front, gps, now);
+        double lineFrom = clock.Elapsed.TotalSeconds;
         bool routeGone = now - routeSeenAt > 0.5;
         int blink = Rig.Blinker(data);
+        LearnWays(allLanes, me, now);
         LanePath? lane = LanePath.Follow(lanes, me.Front, forward, 220f, gps == null ? blink : 0, gps,
-                                         change: routeGone ? blink : 0, over: Math.Clamp(speed * 1.1f, 6f, 25f));
+                                         change: routeGone ? blink : 0, over: Math.Clamp(speed * 1.1f, 6f, 25f), way: WayOf);
+        // With the route gone, stay on the line the truck is on instead of looking for one afresh.
+        lane = heldLine.Pick(lane, !routeNow && Allowed && !reversing, blink, me.Front, forward, speed);
+        // In the oncoming lane: under the bumper runs one that is driven the other way, and yours is to the right of it.
+        ownSide = !Rig.PassingOpposite && LaneWays.On(allLanes, me.Front, forward) is { } under && WayOf(under.Lane) is var runs && runs != 0 && runs > 0 != under.Along
+                  && RoadHelp.OverLine(allLanes.Where(centres.ContainsKey).Select(l => (l, centres[l])), me.Front, forward) is { Left: >= 2.2f } side ? side.Home : null;
+        if (ownSide != null) wrongLaneAt = now;
+        lane = Desire(lines, data, me, lanes, blink, now) ?? lane;
+        lane = OnShoulder(lines, data, me, truck, rigLength, lanes, lane, gps, now) ?? lane;
+        if (clock.Elapsed.TotalSeconds - lineFrom > 0.06 && now - slowToldAt > 60)
+        {
+            slowToldAt = now;
+            Rig.Report($"Cross traffic: finding the green line took {(clock.Elapsed.TotalSeconds - lineFrom) * 1000:F0} ms among {lanes.Count} lanes");
+        }
         LanePath? TheirLane(Body other)
         {
-            Vector3 going = new Vector2(other.Velocity.X, other.Velocity.Z).Length() > 2f ? other.Velocity : other.Axis;
-            return going == Vector3.Zero ? null : LanePath.Follow(lanes, other.Position, Vector3.Normalize(going), 120f);
+            Vector3 going = other.Going;
+            return going == Vector3.Zero ? null : LanePath.Follow(lanes, other.Position, going, 120f, way: WayOf);
         }
         // Where your own lane is, even while you are over the line passing someone.
         var over = RoadHelp.OverLine(lanes.Where(centres.ContainsKey).Select(l => (l, centres[l])), me.Front, forward);
         halfOver = over is { Left: >= 2f };
-        LanePath? home = over is { } o ? LanePath.Follow(lanes, o.Home, forward, 400f) : null;
+        LanePath? home = over is { } o ? LanePath.Follow(lanes, o.Home, forward, 400f, way: WayOf) : null;
 
         // Traffic on its own side is only your business once you are half over, or turning across it.
         bool turningLeft = Rig.Blinker(data) < 0 && speed < 11f;
@@ -1192,9 +1843,18 @@ public class CrossTrafficPlugin : Feature
         var (warn, amount) = aeb.Step(now, hit, speed, Rig.YourThrottle(data) > 0.9f);
         bool held = aeb.Hold(speed, amount, !reversing && Aeb.StoppedAhead(me, heeded, lane), Rig.YourThrottle(data) > 0.9f);
         Hit? left = !reversing && Rig.Blinker(data) < 0 ? Aeb.OncomingOnLeft(me, heeded, lane) : null;
+        // Turning left at your own wish: wait short of the turn while something is coming.
+        if (desire.Now == TurnDesire.State.Going && desire.Side < 0 && desire.Exit is > -2f and { } turnIn
+            && (left is { Seconds: < 7f } || Aeb.OncomingOnLeft(me, bodies, lane) is { Seconds: < 7f })
+            && turnIn < speed * speed / 4f + 8f)
+        {
+            brake = MathF.Max(brake, speed < 0.5f ? 0.15f : Math.Clamp(speed * speed / (2f * MathF.Max(turnIn - 2f, 1f)) / 25f, 0.1f, 0.5f));
+            why = "turning left: letting oncoming traffic pass";
+            lines.Add(new Line("DESIRE: waiting for oncoming traffic", Amber));
+        }
 
         seen = new Seen(me, hit, lane);
-        recorder.WarnWhy = hit == null ? "" : Describe(me, hit, lane) + (lit ? $"; {litText}" : "") + $"; {hit.Value.Seconds:F1} s, closing {hit.Value.Closing * 3.6f:F0} km/h"
+        diary.WarnWhy = hit == null ? "" : Describe(me, hit, lane) + (lit ? $"; {litText}" : "") + $"; {hit.Value.Seconds:F1} s, closing {hit.Value.Closing * 3.6f:F0} km/h"
                                               + (bodies.FirstOrDefault(b => b.Id == hit.Value.Id) is { Id: > 0 } w ? $", it does {Vector3.Dot(w.Velocity, forward) * 3.6f:F0} km/h along your way" : "");
 
         if (amount > 0f)
@@ -1417,13 +2077,14 @@ public class CrossTrafficPlugin : Feature
                 {
                     int here = Enumerable.Range(0, points.Count).MinBy(i => Vector2.DistanceSquared(new(points[i].X, points[i].Z), new(at.X, at.Z)));
                     gpsLeft = nodes[here].Left;
+                    gpsNodes = nodes.Skip(Math.Max(here - 1, 0)).ToArray();
                     line = points.Skip(Math.Max(here - 2, 0)).Take(60).ToList();
                     if (line.Count < 2 || Vector2.Distance(new(points[here].X, points[here].Z), new(at.X, at.Z)) > 400f) line = null;
                 }
             }
         }
         catch { line = null; }
-        if (line == null) gpsLeft = float.MaxValue;
+        if (line == null) (gpsLeft, gpsNodes) = (float.MaxValue, Array.Empty<(Vector3, float)>());
         else if (gpsLeft < 350f) nearDestAt = now;
         gpsLine = (now, at, line);
         return line;
@@ -1442,18 +2103,20 @@ public class CrossTrafficPlugin : Feature
                 foreach (var side in new[] { node.ForwardItem, node.BackwardItem })
                     if (side is Road or Prefab) items[((MapItem)side).Uid] = (MapItem)side;
 
-            if (laneLines.Count > 8000) { laneLines.Clear(); centres.Clear(); }
+            if (laneLines.Count > 8000) { laneLines.Clear(); centres.Clear(); kinds.Clear(); driven.Clear(); strips.Clear(); hidden.Clear(); }
             var lines = new List<Vector3[]>();
             var drawn = new List<Vector3[]>();
             foreach (var (uid, item) in items)
             {
-                if (!laneLines.TryGetValue(uid, out var own)) laneLines[uid] = own = LinesOf(item);
+                if (!laneLines.TryGetValue(uid, out var own)) lock (FileCaches.Gate) laneLines[uid] = own = LinesOf(item);
                 lines.AddRange(own);
                 // Roads show their lane edges, junctions the ways through them.
                 drawn.AddRange(item is Road ? own.SelectMany(line => new[] { Beside(line, -2.25f), Beside(line, 2.25f) }) : own);
             }
             roadLines = drawn.ToArray();
             lanesAround = (at, lines);
+            stripsNear = lines.Where(strips.ContainsKey).Select(l => strips[l]).ToList();
+            hiddenNear = lines.Where(hidden.Contains).ToList();
         }
         catch (Exception ex)
         {
@@ -1472,6 +2135,25 @@ public class CrossTrafficPlugin : Feature
         return point + new Vector3(across.X, 0, across.Y);
     }).ToArray();
 
+    // The road's emergency lane on this side, if a truck fits on it.
+    private void AddStrip(Road road, List<Vector3[]> lanes, bool twoWay, bool listedRight)
+    {
+        var (outer, driven, right) = Shoulder.Outer(lanes, road.InterpolateCurve(0.5f).Position, twoWay, listedRight);
+        string type = road.RoadType.ToString();
+        if (!spaces.TryGetValue(type, out var space))
+        {
+            var unit = ETS2LA.Game.SiiFiles.SiiFileHandler.Current.GetRoadUnit("road." + type);      // the units carry the game's full name
+            float Of(string key) => unit != null && unit.Attributes.TryGetValue(key, out var v)
+                && float.TryParse(Convert.ToString((object)v, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
+            spaces[type] = space = (Of("shoulder_space_right"), Of("shoulder_space_left"));
+        }
+        var half = right ? road.Right : road.Left;
+        float width = Shoulder.Usable(right ? space.Right : space.Left, half.ShoulderBlocked,
+            half.Railings.Models.Where(m => m.Model.ToString() is { Length: > 0 }).Select(m => m.Offset));
+        if (width < Shoulder.Needed) return;
+        strips[outer] = new Strip(driven, Shoulder.LaneHalf + width / 2f, width);
+    }
+
     private List<Vector3[]> LinesOf(MapItem item)
     {
         var lines = new List<Vector3[]>();
@@ -1481,16 +2163,30 @@ public class CrossTrafficPlugin : Feature
             {
                 var parsed = new ParsedRoad(road);
                 int steps = (int)Math.Clamp(road.Length / 4f, 2f, 60f);
+                bool off = ClosedRoads.Hidden(road.ShowInUiMap, road.AiVehicles, road.RoadType.ToString());
+                bool twoWay = parsed.GetLaneCount(Side.Left) > 0 && parsed.GetLaneCount(Side.Right) > 0;
                 foreach (Side side in new[] { Side.Left, Side.Right })
+                {
+                    var mine = new List<Vector3[]>();
                     for (int i = 0; i < parsed.GetLaneCount(side); i++)
                     {
                         var line = Enumerable.Range(0, steps + 1)
                             .Select(k => parsed.InterpolateLane((float)k / steps, side, i).Position).ToArray();
                         lines.Add(line);
-                        if (parsed.GetLaneCount(Side.Left) > 0 && parsed.GetLaneCount(Side.Right) > 0)
+                        mine.Add(line);
+                        if (off) hidden.Add(line);
+                        kinds[line] = !twoWay ? 0 : side == Side.Right ? LaneWays.RightHalf : LaneWays.LeftHalf;
+                        if (twoWay)
                             centres[line] = Enumerable.Range(0, steps + 1)
                                 .Select(k => road.InterpolateCurve((float)k / steps).Position).ToArray();
                     }
+                    if (mine.Count == 0) continue;
+                    int way = LaneWays.Driven(Shoulder.Outer(mine, road.InterpolateCurve(0.5f).Position, twoWay, side == Side.Right).Right, road.LeftHandTraffic);
+                    foreach (var l in mine) driven[l] = way;
+                    if (!off && !road.LeftHandTraffic)
+                        try { AddStrip(road, mine, twoWay, side == Side.Right); }
+                        catch { } // a road mod without the usual definitions: no emergency lane, but keep its lanes
+                }
             }
             else if (item is Prefab prefab)
             {
@@ -1498,7 +2194,11 @@ public class CrossTrafficPlugin : Feature
                 Func<Vector3, Vector3>? toWorld = PrefabGeometry.WorldTransform(parsed);
                 if (toWorld != null && parsed.Descriptor != null)
                     foreach (var curve in parsed.Descriptor.NavCurves)
-                        lines.Add(PrefabGeometry.Sample(curve, toWorld).ToArray());
+                    {
+                        var line = PrefabGeometry.Sample(curve, toWorld).ToArray();
+                        lines.Add(line);
+                        kinds[line] = LaneWays.Junction;
+                    }
             }
         }
         catch { } // an odd piece just has no lanes
@@ -1579,7 +2279,7 @@ public class CrossTrafficPlugin : Feature
                                       Allowed, Rig.YourThrottle(data) > 0.5f, hold);
         if (amount is float a)
         {
-            if (a < 0f) creep = -a;
+            if (a < 0f) (creep, creepWhy) = (-a, "inching into the junction");
             else brake = MathF.Max(brake, a);
             why = $"{distance:F1} m before the crossing road";
         }
@@ -1620,11 +2320,11 @@ public class CrossTrafficPlugin : Feature
         });
     }
 
-    private static List<RoutePoint> SampleRoute(PlannedPathData planned, Vector3 truck)
+    private static List<RoutePoint> SampleRoute(PlannedPathData planned, Vector3 truck, float ahead = LookAhead)
     {
         var route = new List<RoutePoint>();
         float here = planned.GetFactorForPoint(truck) * planned.TotalLength;
-        for (float s = -20f; s <= LookAhead; s += Step)
+        for (float s = -20f; s <= ahead; s += Step)
         {
             float at = here + s;
             if (at < 0 || at > planned.TotalLength) continue;
@@ -1646,6 +2346,7 @@ public class CrossTrafficPlugin : Feature
         if (traffic == null) return movers;
 
         double now = clock.Elapsed.TotalSeconds;
+        var still = new List<Box>();
         foreach (var vehicle in traffic.vehicles)
         {
             if (vehicle.Position == Vector3.Zero) continue;
@@ -1658,8 +2359,17 @@ public class CrossTrafficPlugin : Feature
                 var corners = part.GetCornersOnGround();
                 bodies.Add(new Body(vehicle.id, part.Position, mover.Velocity, mover.TurnRate,
                                     part.Size.Z, corners[3] - corners[0]));
+                // Not the queue on the bridge above.
+                if (mover.Velocity.LengthSquared() < 0.25f && Vector3.Distance(part.Position, truck) < 120f && MathF.Abs(part.Position.Y - truck.Y) < 5f
+                    && tracker.Knows(vehicle.id, now)) still.Add(BoxOf(corners));
             }
         }
+        ParkedVehicle[] parkedCars = [];
+        try { parkedCars = ParkedVehiclesProvider.Current.GetCurrentParkedVehicleData()?.vehicles?.ToArray() ?? []; } catch { } // the list can change under us
+        foreach (var parked in parkedCars)
+            if (parked.Position != Vector3.Zero && Vector3.Distance(parked.Position, truck) < 120f && MathF.Abs(parked.Position.Y - truck.Y) < 5f)
+                still.Add(BoxOf(parked.GetCornersOnGround()));
+        standing = still.ToArray();
         return movers;
     }
 

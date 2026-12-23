@@ -18,7 +18,7 @@ public class ArLinesPlugin : Feature
         Id = "thegoldenv.arlines",
         Name = "AR lines (route, lane, toll guide)",
         Description = "Draws the route (blue), the map lane (green) and the toll guide (yellow, orange while steering) on the road. " +
-                      "Works from any camera. Needs Cross traffic on.",
+                      "Works from any camera. Needs Cross traffic on. The plain look: only used while AR drive view is off.",
         Version = "1.0.0",
         AuthorName = "TheGoldenV",
     };

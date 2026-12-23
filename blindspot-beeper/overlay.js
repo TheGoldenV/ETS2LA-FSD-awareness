@@ -3,12 +3,13 @@
 // and a shape attached to the truck is already relative to it. Both go through the page's own camera.
 (function () {
   "use strict";
-  var data = null, received = 0;
+  var data = null, received = 0, arrived = [], kept = new Map();
 
   function connect() {
     var socket = new WebSocket("ws://localhost:37527");
+    socket.onopen = function () { arrived = []; kept.forEach(drop); kept.clear(); }; // it is all sent again
     socket.onmessage = function (e) {
-      try { data = JSON.parse(e.data); received = Date.now(); } catch (error) { }
+      try { data = JSON.parse(e.data); received = Date.now(); if (data.tiles) arrived = arrived.concat(data.tiles); } catch (error) { }
     };
     socket.onclose = function () { setTimeout(connect, 2000); };
   }
@@ -84,6 +85,104 @@
     });
   }
 
+  // ---- What is solid, as soft shapes in the page's own 3D scene. The world comes in squares of 16 m that stay as they are.
+  var NODES = 35, CELL = 0.5, SQUARE = 16, FORGET = 170;
+  var solid = null; // what is needed to draw them: made from the page's own sky, which has all the parts
+
+  function drop(tile) { if (tile.mesh) { tile.mesh.parent && tile.mesh.parent.remove(tile.mesh); tile.mesh.geometry.dispose(); tile.mesh = null; } }
+
+  function prepare(page) {
+    if (solid && solid.page === page) return solid;
+    var sky = page.scene && page.scene.children.find(function (o) { return o.isMesh && o.material && o.material.isShaderMaterial; });
+    if (!sky) return null;
+    kept.forEach(drop);
+    var light = page.colors && Number(page.colors.groundColor) > 0x808080, grey = light ? [0.70, 0.71, 0.73] : [0.47, 0.49, 0.52];
+    var ground = page.colors ? Number(page.colors.groundColor) : 0x272727;
+    var material = new sky.material.constructor({
+      transparent: true, depthWrite: true, side: 2,
+      uniforms: { center: { value: [0, 0, 0] }, grey: { value: grey }, boxes: { value: new Array(16).fill(1e6) }, sizes: { value: new Array(8).fill(0) },
+                  mist: { value: [(ground >> 16 & 255) / 255, (ground >> 8 & 255) / 255, (ground & 255) / 255] } },
+      vertexShader: "uniform vec3 center; attribute float high; varying vec3 at; varying vec3 up; varying float h;" +
+        "void main() { at = position - center; up = normal; h = high; gl_Position = projectionMatrix * viewMatrix * vec4(at, 1.0); }",
+      fragmentShader: "uniform vec3 grey; uniform vec3 mist; uniform vec4 boxes[4]; uniform vec2 sizes[4]; varying vec3 at; varying vec3 up; varying float h;" +
+        "void main() { vec3 n = normalize(up); float away = 1e6;" +
+        " for (int i = 0; i < 4; i++) { vec2 d = at.xz - boxes[i].xy, f = boxes[i].zw; away = min(away, length(max(abs(vec2(dot(d, f), dot(d, vec2(-f.y, f.x)))) - sizes[i], 0.0))); }" +
+        " float light = 0.58 + 0.34 * n.y + 0.16 * dot(n, vec3(0.62, 0.35, 0.70));" +
+        " vec3 c = grey * light * mix(0.78, 1.0, smoothstep(0.0, 0.9, h));" +
+        " float near = 1.0 - smoothstep(0.15, 1.5, away), touch = 1.0 - smoothstep(0.0, 0.45, away);" +
+        " c = mix(c, mix(vec3(1.0, 0.60, 0.16), vec3(0.96, 0.22, 0.12), touch) * (0.75 + 0.35 * light), near * smoothstep(0.02, 0.35, h));" +
+        " float far = length(at.xz); c = mix(c, mist, 0.75 * smoothstep(45.0, 115.0, far));" +
+        " gl_FragColor = vec4(c, 0.94 * smoothstep(0.02, 0.30, h) * (1.0 - smoothstep(80.0, 112.0, far))); }"
+    });
+    solid = { page: page, sky: sky, material: material, Geometry: Object.getPrototypeOf(sky.geometry.constructor), Attribute: sky.geometry.attributes.position.constructor, origin: null };
+    // The scene moves with the truck: its place is read as the picture is drawn, so nothing lags a frame behind.
+    var before = page.scene.onBeforeRender;
+    page.scene.onBeforeRender = function () {
+      if (before) before.apply(this, arguments);
+      var c = page.truckRenderer && page.truckRenderer.center;
+      if (c && solid.origin) material.uniforms.center.value = [c.X - solid.origin[0], c.Y, c.Z - solid.origin[1]];
+    };
+    return solid;
+  }
+
+  function shape(tile) {
+    var space = tile.d.indexOf(" "), road = Number(tile.d.slice(0, space)), raw = atob(tile.d.slice(space + 1)), bytes = new Uint8Array(raw.length);
+    for (var b = 0; b < raw.length; b++) bytes[b] = raw.charCodeAt(b);
+    var v = new Int16Array(bytes.buffer), number = new Int32Array(NODES * NODES).fill(-1), place = [], normal = [], high = [], index = [];
+    if (!solid.origin) solid.origin = [tile.x * SQUARE, tile.z * SQUARE];
+    var x0 = tile.x * SQUARE - solid.origin[0], z0 = tile.z * SQUARE - solid.origin[1];
+    function is(i, j) { return v[(j * NODES + i) * 2 + 1] !== -32768; }
+    function y(i, j) { var n = (j * NODES + i) * 2; return (v[n] + v[n + 1]) / 100; }
+    function node(i, j) {
+      var n = j * NODES + i;
+      if (number[n] >= 0) return number[n];
+      var here = y(i, j), dx = (is(i + 1, j) ? y(i + 1, j) : here) - (is(i - 1, j) ? y(i - 1, j) : here), dz = (is(i, j + 1) ? y(i, j + 1) : here) - (is(i, j - 1) ? y(i, j - 1) : here);
+      var long = Math.hypot(dx, 2 * CELL, dz);
+      place.push(x0 + (i - 1) * CELL, road + here, z0 + (j - 1) * CELL); normal.push(-dx / long, 2 * CELL / long, -dz / long); high.push(v[n * 2] / 100);
+      return number[n] = high.length - 1;
+    }
+    for (var j = 1; j < NODES - 2; j++)
+      for (var i = 1; i < NODES - 2; i++) {
+        if (!is(i, j) || !is(i + 1, j) || !is(i, j + 1) || !is(i + 1, j + 1)) continue;
+        var n = (j * NODES + i) * 2, m = n + NODES * 2;
+        if (Math.max(v[n], v[n + 2], v[m], v[m + 2]) < 3) continue;
+        var a = node(i, j), c = node(i + 1, j), d = node(i, j + 1), e = node(i + 1, j + 1);
+        // Split along the wall, not across it: else its edge looks like a saw.
+        if (Math.abs(y(i, j) - y(i + 1, j + 1)) < Math.abs(y(i + 1, j) - y(i, j + 1))) index.push(a, d, e, a, e, c); else index.push(a, d, c, c, d, e);
+      }
+    if (!index.length) return;
+    var geometry = new solid.Geometry();
+    geometry.setAttribute("position", new solid.Attribute(place, 3));
+    geometry.setAttribute("normal", new solid.Attribute(normal, 3));
+    geometry.setAttribute("high", new solid.Attribute(high, 1));
+    geometry.setIndex(index);
+    tile.mesh = new solid.sky.constructor(geometry, solid.material);
+    tile.mesh.frustumCulled = false; // its place is only known to the graphics card
+    tile.mesh.renderOrder = 2;
+    solid.page.scene.add(tile.mesh);
+  }
+
+  function solids(page, center, fresh) {
+    if (!prepare(page)) return;
+    arrived.splice(0, 4).forEach(function (tile) { // a few with each picture
+      var key = tile.x + "_" + tile.z, old = kept.get(key);
+      if (old) drop(old);
+      if (tile.d) kept.set(key, tile); else kept.delete(key);
+    });
+    var made = 0;
+    kept.forEach(function (tile, key) {
+      if (center && Math.hypot((tile.x + 0.5) * SQUARE - center.X, (tile.z + 0.5) * SQUARE - center.Z) > FORGET) { drop(tile); kept.delete(key); return; }
+      if (!tile.mesh && !tile.empty && made < 4) { made++; shape(tile); tile.empty = !tile.mesh; }
+      if (tile.mesh) tile.mesh.visible = fresh;
+    });
+    var u = solid.material.uniforms, rig = data && data.rig || [];
+    for (var i = 0; i < 4; i++) {
+      var b = rig[i] || [1e6, 1e6, 1, 0, 0, 0];
+      for (var k = 0; k < 4; k++) u.boxes.value[i * 4 + k] = b[k];
+      u.sizes.value[i * 2] = b[4]; u.sizes.value[i * 2 + 1] = b[5];
+    }
+  }
+
   function drawText(lines, width) {
     if (!lines.length) return;
     context.font = "600 13px system-ui, sans-serif";
@@ -113,10 +212,12 @@
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
 
-    var page = window.__tgvViz;
-    if (!data || Date.now() - received > 1000 || !page) return; // nothing fresh: draw nothing
+    var page = window.__tgvViz, fresh = data && Date.now() - received <= 1000;
+    if (!page) return;
     var camera = page.camera && page.camera.c;
     var center = page.truckRenderer && page.truckRenderer.center;
+    try { solids(page, center, !!fresh); } catch (error) { if (!frame.told) { frame.told = true; console.warn("FSD awareness shapes:", error); } }
+    if (!fresh) return; // nothing fresh: draw nothing
     if (camera && center) {
       for (var i = 0; i < data.shapes.length; i++) drawShape(data.shapes[i], camera, center, width, height);
       var vehicles = page.vehicleRenderer;

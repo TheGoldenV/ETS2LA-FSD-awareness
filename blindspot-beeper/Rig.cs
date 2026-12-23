@@ -43,7 +43,18 @@ internal static class Rig
 
     /// <summary>What the steering limiter is doing.</summary>
     public static volatile string GuardLine = "";
+    /// <summary>For the recordings: what lane assist asks the wheel for, and where the green line is.</summary>
+    public static float LaneAssistAsks;
+    public static CrossTraffic.LaneSight Sight = new(99f, 1f, 0f, 0f);
     public static volatile string WrongLine = "";
+    public static volatile string DesireLine = "";
+    public static volatile string ShoulderLine = "";
+
+    /// <summary>Why Cross traffic is on a pedal just now, for the "why" lines.</summary>
+    public static volatile string PedalWhy = "";
+
+    /// <summary>Cars came at you in the lane right beside you a moment ago, so it is the other direction's.</summary>
+    public static volatile bool OncomingLeft = false, OncomingRight = false;
 
     /// <summary>The gap the merge helper is waiting for, shown on the road and in the window.</summary>
     public static volatile Gap? Gap = null;
@@ -74,9 +85,12 @@ internal static class Rig
     }
 
     /// <summary>Logs a line and hands it to Cross Traffic's recorder.</summary>
-    /// <summary>Your own foot on the throttle: what the game reports, less what ETS2LA sends.</summary>
+    /// <summary>Your own foot on the throttle: your key, or what the game reports less what ETS2LA sends.</summary>
     public static float YourThrottle(GameTelemetryData data) =>
-        MathF.Max(0f, data.truckFloat.userThrottle - MathF.Max(OutputWatch.Throttle(), OutputWatch.Total()));
+        ThrottleKey.Down() ? 1f : MathF.Max(0f, data.truckFloat.userThrottle - MathF.Max(OutputWatch.Throttle(), OutputWatch.Total()));
+
+    /// <summary>The same for your brake, 0 to 1.</summary>
+    public static float YourBrake(GameTelemetryData data) => BrakeKey.Down() ? 1f : MathF.Max(0f, data.truckFloat.userBrake - OutputWatch.Brake());
 
     public static void Report(string line)
     {
@@ -125,7 +139,8 @@ internal static class Rig
         rig.Add(Geometry.Truck(
             data.truckPlacement.coordinate.ToVector3(),
             (float)data.truckPlacement.rotation.X,
-            data.configVector.truckWheelPositions.Take(truckWheels)));
+            data.configVector.truckWheelPositions.Take(truckWheels),
+            -data.configVector.truckHookPosition.Z));
 
         foreach (var trailer in data.trailers)
         {

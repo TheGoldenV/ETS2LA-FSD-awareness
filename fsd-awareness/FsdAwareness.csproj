@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- One plugin for ETS2LA: FSD Awareness. Every feature lives in the two folders beside this one. -->
+  <!-- One plugin for ETS2LA: FSD Awareness. Every feature lives in the three folders beside this one. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -12,15 +12,17 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\blindspot-beeper\*.cs;..\cross-traffic\*.cs" />
+    <Compile Include="..\blindspot-beeper\*.cs;..\cross-traffic\*.cs;..\autonomy\*.cs" />
+    <!-- Your own additions: a folder "personal" beside this one is built in as well. It is not part of the repository. -->
+    <Compile Include="..\personal\*.cs" Condition="Exists('..\personal')" />
+    <Reference Include="$(ETS2LADir)\System.Drawing.Common.dll;$(ETS2LADir)\System.Drawing.Primitives.dll" Condition="Exists('..\personal')"><Private>false</Private></Reference>
     <EmbeddedResource Include="..\blindspot-beeper\overlay.js" LogicalName="BlindSpotBeeper.overlay.js" />
     <Using Include="FsdAwareness" />
   </ItemGroup>
 
   <ItemGroup>
-    <Reference Include="$(ETS2LADir)\ETS2LA.*.dll;$(ETS2LADir)\TruckLib*.dll;$(ETS2LADir)\SoundFlow.dll;$(ETS2LADir)\Hexa*.dll;$(ETS2LADir)\Libraries\tumppi066.pathlib\PathLib.dll">
+    <Reference Include="$(ETS2LADir)\ETS2LA.*.dll;$(ETS2LADir)\TruckLib*.dll;$(ETS2LADir)\RBush.dll;$(ETS2LADir)\SoundFlow.dll;$(ETS2LADir)\Hexa*.dll;$(ETS2LADir)\Libraries\tumppi066.pathlib\PathLib.dll">
       <Private>false</Private>
     </Reference>
-    <Reference Include="$(ETS2LADir)\System.Drawing.Common.dll;$(ETS2LADir)\System.Drawing.Primitives.dll"><Private>false</Private></Reference>
   </ItemGroup>
 </Project>

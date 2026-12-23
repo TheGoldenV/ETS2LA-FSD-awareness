@@ -348,6 +348,10 @@ public static class Junction
 public class Tracker
 {
     private readonly Dictionary<int, (Vector3 Position, double Time, Vector3 Velocity, Vector3 Raw, float TurnRate)> seen = new();
+    private readonly Dictionary<int, double> since = new();
+
+    /// <summary>Watched long enough to say whether it stands: a vehicle just met has no speed yet.</summary>
+    public bool Knows(int id, double time) => since.TryGetValue(id, out double at) && time - at > 0.7;
 
     public Mover Update(int id, Vector3 position, double time)
     {
@@ -355,6 +359,7 @@ public class Tracker
             || Vector3.Distance(position, last.Position) > 30f)
         {
             seen[id] = (position, time, Vector3.Zero, Vector3.Zero, 0f);
+            since[id] = time;
             return new Mover(id, position, Vector3.Zero);
         }
 

@@ -66,7 +66,8 @@ public class QueuePush
     public enum State { Idle, Pushing, Staying, Easing }
     public State Now { get; private set; }
 
-    private double oppAt = -100;
+    public const float FastLane = 45f / 3.6f;  // the left lane at this or more: a cab at a crawl has no business there
+    private double oppAt = -100, fastAt = -100;
     private double last, flowAt = -100, stoppedAt = -1, since, cooldownUntil, blockedAt = -1, doneAt = -1, stayFrom, clearSince = -1;
     private float steer, width = 4f;
     private bool toldRoom, toldWait;
@@ -148,6 +149,7 @@ public class QueuePush
         {
             if (v.Lights) return "traffic light ahead: the light decides, not a dead lane";
             if (v.Now - oppAt < 30) return "left lane has oncoming traffic: not pushing";
+            if (v.Now - fastAt < 15) return "left lane is fast: not pushing into it";
         }
         if (Now == State.Staying) return QueueLeft(v.Cars, v.RigLength)
             ? "holding the left lane: queue still beside the rig" : "holding the left lane: queue passed, letting go";
@@ -175,8 +177,9 @@ public class QueuePush
         var left = v.Cars.Where(Left).ToList();
         if (left.Any(c => c.Speed > 2f)) flowAt = v.Now;
         if (AnyOpposing(v.Cars)) oppAt = v.Now;
+        if (left.Any(c => c.Speed > FastLane)) fastAt = v.Now;
         bool oncoming = v.Now - oppAt < 30;      // something came at us in that lane lately: it is not ours to use
-        bool flow = v.Now - flowAt < 15 && !oncoming;
+        bool flow = v.Now - flowAt < 15 && !oncoming && v.Now - fastAt >= 15;
         float? gap = Blocker(v.Cars);
 
         switch (Now)

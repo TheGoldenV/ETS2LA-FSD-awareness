@@ -12,6 +12,7 @@ public sealed class VizScene
     private readonly List<Shape> shapes = new();
     private readonly List<Text> text = new();
     private readonly HashSet<string> marked = new();
+    private float[][] rig = Array.Empty<float[]>();
 
     public int Shapes => shapes.Count;
 
@@ -40,5 +41,9 @@ public sealed class VizScene
 
     public void Say(string line, string color) => text.Add(new Text(line, color));
 
-    public string ToJson() => JsonSerializer.Serialize(new { shapes, text, marked });
+    /// <summary>Where the truck and its trailers are, from the truck's own position: what is close to them glows.</summary>
+    public void Stand(IEnumerable<Autonomy.Box> boxes, Vector3 truck) =>
+        rig = boxes.Take(4).Select(b => new[] { b.Centre.X - truck.X, b.Centre.Y - truck.Z, b.Forward.X, b.Forward.Y, b.HalfLength, b.HalfWidth }).Where(b => b.All(float.IsFinite)).ToArray();
+
+    public string ToJson() => JsonSerializer.Serialize(new { shapes, text, marked, rig });
 }

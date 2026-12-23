@@ -1,4 +1,7 @@
 bin/
 obj/
 *.dll
-out.txt
+*.exe
+*.log
+out*.txt
+personal/

@@ -38,6 +38,13 @@ internal static class PathfindingLink
         return current != null && settings!.GetField("EnableIndicators")?.GetValue(current) is true;
     }
 
+    /// <summary>Pathfinding holds the indicator that is on for its own.</summary>
+    public static bool Its()
+    {
+        try { return Ready() && started!.GetValue(pathfinding) is true; }
+        catch { return false; }
+    }
+
     /// <summary>Has to be called all the while, or Pathfinding cancels the indicator after a second.</summary>
     public static bool Hold()
     {

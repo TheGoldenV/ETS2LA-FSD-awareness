@@ -42,14 +42,16 @@ public sealed class WhyLog
 
     /// <summary>Something the truck did. <paramref name="who"/> when we know which feature did it.</summary>
     /// <param name="side">-1 left, +1 right, 0 none.</param>
-    public string Action(double now, string clock, string action, int side, string? who = null)
+    /// <param name="reason">What it gave as its reason at that moment; beats whatever it said before.</param>
+    public string Action(double now, string clock, string action, int side, string? who = null, string? reason = null)
     {
         string what = side == 0 ? action : $"{action} {(side < 0 ? "left" : "right")}";
         string because;
         lock (gate)
         {
             var recent = claims.Where(c => now - c.T <= Window && c.T <= now + 0.5).Reverse().ToList();
-            if (who != null)
+            if (who != null && !string.IsNullOrWhiteSpace(reason)) because = $"{who}: {reason}";
+            else if (who != null)
                 because = recent.FirstOrDefault(c => c.Who == who) is { Who: not null } mine ? $"{mine.Who}: {mine.What}" : $"{who} (no reason given)";
             else
             {

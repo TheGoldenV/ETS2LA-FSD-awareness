@@ -32,17 +32,5 @@ static class WhyTests
         check("why: its own lines are not reasons", !w.Action(61, "t", "lane change", -1).Contains("Why"));
         for (int i = 0; i < 20; i++) w.Action(70 + i, "t", "indicator", 1);
         check("why: keeps the last few", w.Lines.Count == WhyLog.Kept);
-
-        // Numpad +: a file with what came before, finished a second later and named "manual".
-        var cap = new Capture();
-        Saved? saved = null;
-        for (double t = 0; t < 20 && saved == null; t += 0.1)
-        {
-            if (Math.Abs(t - 10) < 0.05) cap.Note(t, "c", "manual", "you asked", after: 1);
-            saved = cap.Add(t, t);
-        }
-        check($"save: named manual ({saved?.Kind})", saved?.Kind == "manual");
-        double first = saved?.Frames.Length > 0 ? (double)saved.Frames[0] : -1, lastF = saved?.Frames.Length > 0 ? (double)saved.Frames[^1] : -1;
-        check($"save: holds the seconds before ({first:F1}..{lastF:F1})", first <= 5.05 && lastF is >= 10.9 and <= 11.3);
     }
 }

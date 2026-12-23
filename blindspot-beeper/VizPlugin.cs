@@ -19,7 +19,7 @@ public class VizPlugin : Feature
     {
         Id = "thegoldenv.fsdvisualization",
         Name = "FSD Visualization",
-        Description = "Draws blind spots, the merge gap, overtaking room, warned vehicles, barriers and assistant status on ETS2LA's Visualization page. Edits that page while enabled and puts it back when disabled.",
+        Description = "Draws the solid things around the truck as soft grey shapes that glow when they are close, blind spots, the merge gap, overtaking room, warned vehicles, barriers and assistant status on ETS2LA's Visualization page. Edits that page while enabled and puts it back when disabled.",
         Version = "0.1.0",
         AuthorName = "TheGoldenV"
     };
@@ -29,6 +29,10 @@ public class VizPlugin : Feature
     private const int Port = 37527; // next to the visualization's own 37525 and 37526
 
     private VizServer? server;
+    private readonly Autonomy.Shapes solids = new();
+    private readonly List<Vector3> trail = new();       // where the truck was: the height of the road there
+    private volatile Autonomy.View? view;
+    private long viewAt;
     private static string PageFile => Path.Combine(AppContext.BaseDirectory, "wwwroot", "Visualization", "index.html");
 
     // From Cross Traffic Assist, which lives in its own file. Each with when it arrived.
@@ -47,6 +51,7 @@ public class VizPlugin : Feature
         Events.Current.Subscribe<int[]>("CrossTraffic.Threats", OnThreats);
         Events.Current.Subscribe<(Vector3[], string, int)>("CrossTraffic.Overtake", OnOvertake);
         Events.Current.Subscribe<(int[], Vector3[], bool, string[], int[])>("CrossTraffic.Hud", OnHud);
+        Events.Current.Subscribe<Autonomy.View>("Autonomy.View", OnView);
         try { server = new VizServer(Port); }
         catch (Exception ex) { Report($"Could not open port {Port}: {ex.Message}"); }
         AddToPage();
@@ -59,8 +64,11 @@ public class VizPlugin : Feature
         Events.Current.Unsubscribe<int[]>("CrossTraffic.Threats", OnThreats);
         Events.Current.Unsubscribe<(Vector3[], string, int)>("CrossTraffic.Overtake", OnOvertake);
         Events.Current.Unsubscribe<(int[], Vector3[], bool, string[], int[])>("CrossTraffic.Hud", OnHud);
+        Events.Current.Unsubscribe<Autonomy.View>("Autonomy.View", OnView);
         server?.Dispose();
         server = null;
+        solids.Clear();
+        trail.Clear();
         try
         {
             if (File.Exists(PageFile))
@@ -126,6 +134,8 @@ public class VizPlugin : Feature
         Interlocked.Exchange(ref hudAt, Environment.TickCount64);
     }
 
+    private void OnView(Autonomy.View value) { view = value; Interlocked.Exchange(ref viewAt, Environment.TickCount64); }
+
     private static bool Fresh(ref long at) => Environment.TickCount64 - Interlocked.Read(ref at) < 1000;
 
     public override void Tick()
@@ -139,6 +149,23 @@ public class VizPlugin : Feature
         var scene = new VizScene();
         Vector3 truck = data.truckPlacement.coordinate.ToVector3();
         float speed = Rig.Speed(data);
+
+        // The solid things around it. Only what is new is worked out.
+        var model = Autonomy.RigModel.From(rig, new[] { 1.275f, 1.28f });
+        var poses = Autonomy.RigModel.Poses(rig);
+        scene.Stand(Enumerable.Range(0, Math.Min(model.Count, 4)).Select(k => model.BoxOf(k, poses[k])), truck);
+        if (trail.Count == 0 || Vector3.Distance(trail[^1], truck) > 5f)
+        {
+            if (trail.Count > 0 && Vector3.Distance(trail[^1], truck) > 100f) { trail.Clear(); solids.Clear(); }
+            trail.Add(truck);
+            if (trail.Count > 24) trail.RemoveAt(0);
+        }
+        if (Autonomy.Scenery.Latest is { } around)
+        {
+            float turn = rig[0].Heading * MathF.Tau;
+            var facts = Autonomy.Facts.Now;
+            solids.Step(around, new Vector2(truck.X - 25f * MathF.Sin(turn), truck.Z - 25f * MathF.Cos(turn)), facts == null ? trail : trail.Concat(facts.Route).Concat(facts.Lane).ToList());
+        }
 
         // Blind spots, riding along with the truck.
         int blinker = Rig.Blinker(data);
@@ -193,6 +220,14 @@ public class VizPlugin : Feature
                          room.Level == 2 ? "rgba(255,60,50,0.40)" : "rgba(60,230,110,0.35)");
         }
 
+        // The way the pilot has in mind while it steers itself, and what it is doing.
+        if (Fresh(ref viewAt) && view is { } pilot)
+        {
+            if (Autonomy.Wheel.Shared.Now(Autonomy.Wheel.Time) is Autonomy.Hand.TightFit or Autonomy.Hand.BackOut or Autonomy.Hand.Arrival)
+                scene.Ribbon(pilot.Path.Where((_, i) => i % 3 == 0).Take(40).Select(p => p with { Y = p.Y + 0.15f }).ToArray(), 2.2f, "rgba(60,170,255,0.38)");
+            if (pilot.Headline.Length > 0) scene.Say(pilot.Headline, pilot.Blocked ? Red : Amber);
+        }
+
         // Vehicles being braked for or warned about.
         foreach (int id in braking.Concat(Fresh(ref threatsAt) ? threats : Array.Empty<int>()))
             if (id >= 0) scene.Mark(id);
@@ -204,6 +239,6 @@ public class VizPlugin : Feature
         if (Rig.OvertakeLine.Length > 0) scene.Say($"Overtake: {Rig.OvertakeLine}", White);
         if (Rig.MergeLine.Length > 0) scene.Say($"Merge: {Rig.MergeLine}", White);
 
-        server.Send(scene.ToJson());
+        server.Send(scene.ToJson(), solids.Tiles);
     }
 }

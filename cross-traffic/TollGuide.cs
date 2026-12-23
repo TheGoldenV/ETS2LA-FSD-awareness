@@ -86,7 +86,11 @@ public class TollGuide
                 }
                 if (plan == null) return Ease(v, "barrier lost", "Toll guide: barrier lost, lane assist steers");
                 if (plan.RowAlong < LockAt) locked = plan;
-                var (side, _) = Where(v, plan);
+                var (side, heading) = Where(v, plan);
+                // 19 Dec 03:28: the truck stood in the booth, crept back, and the guide held the wheel hard over for four
+                // hours while the truck came round to 81 degrees.
+                if (v.Speed < -0.3f) return Ease(v, "rolling backwards", "Toll guide: rolling backwards, let go");
+                if (MathF.Abs(heading) > 35f * MathF.PI / 180f) return Ease(v, "crooked in the booth", "Toll guide: crooked in the booth, let go. Steer yourself");
                 closest = MathF.Min(closest, MathF.Abs(side));
                 if (plan.RowAlong < -(v.RigLength + Clear)) return Ease(v, "", "Toll guide: through, lane assist steers");
                 // Not in the first 1.5 s: the truck may still be swinging from before (18:34:59 on 11 Dec).
@@ -125,7 +129,7 @@ public class TollGuide
         var (side, heading) = Where(v, plan);
         (Side, Heading) = (side, heading);
         float want = LaneKeep.Law(v.Speed, side, heading, 0f, ref help, dt);
-        float target = Math.Clamp(want / v.Gain!.Value, -MaxSteer, MaxSteer);
+        float target = MathF.Abs(v.Speed) < 0.3f ? steer : Math.Clamp(want / v.Gain!.Value, -MaxSteer, MaxSteer); // standing: leave the wheel
         steer += Math.Clamp(target - steer, -Rate * (float)dt, Rate * (float)dt);
         string panel = plan.RowAlong > 0 ? $"TOLL GUIDE: to the booth opening, {plan.RowAlong:F0} m" : "TOLL GUIDE: through the booth";
         return new GuideOut(steer, panel, note, line, true);

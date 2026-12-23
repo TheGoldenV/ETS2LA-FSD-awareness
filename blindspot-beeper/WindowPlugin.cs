@@ -273,9 +273,12 @@ public class BlindSpotWindowPlugin : Feature
         ImGui.Text(current.Status);
         if (current.Overtake.Length > 0) ImGui.TextColored(current.OvertakeColor, current.Overtake);
         if (Rig.MergeStatus.Length > 0) ImGui.Text(Rig.MergeStatus);
+        if (ExitCoach.Line.Length > 0) ImGui.Text(ExitCoach.Line);
         if (Rig.PushLine.Length > 0) ImGui.Text(Rig.PushLine);
         if (Rig.GuardLine.Length > 0) ImGui.Text(Rig.GuardLine);
         if (Rig.WrongLine.Length > 0) ImGui.Text(Rig.WrongLine);
+        if (Rig.DesireLine.Length > 0) ImGui.Text(Rig.DesireLine);
+        if (Rig.ShoulderLine.Length > 0) ImGui.Text(Rig.ShoulderLine);
 
         Vector2 origin = ImGui.GetCursorScreenPos();
         Vector2 size = ImGui.GetContentRegionAvail();

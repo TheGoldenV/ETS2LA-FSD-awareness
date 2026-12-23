@@ -319,6 +319,7 @@ public class AutoOvertakePlugin : Feature
 
         var unmet = new List<string>();
         if (blinker != 0) unmet.Add("your indicator is on");
+        if (ExitCoach.Near) unmet.Add("your exit is near");
         if (leftLane != true) unmet.Add(leftLane == null ? "cannot tell the lanes here" : "no lane to your left");
         else if (!Free(rig, traffic, speed, -1, rear - 10f, front + MathF.Max(40f, speed * 2f))) unmet.Add("left lane is not free");
         if (TurnWatch.Turning(planned, truck.Origin, 1, ClearToStart) || TurnWatch.Turning(planned, truck.Origin, -1, ClearToStart))
@@ -395,6 +396,7 @@ public class AutoOvertakePlugin : Feature
         {
             if (TurnWatch.Turning(planned, truck.Origin, 1, NeededWithin)) return "your route goes right soon";
             if (JunctionAhead(planned, truck, NeededWithin)) return "junction coming up";
+            if (ExitCoach.Near) return "your exit is near";
             if (MergeAhead.Find(planned, truck) is { Side: 1 }) return "your route moves right soon";
         }
         catch { return "cannot read the route ahead"; }

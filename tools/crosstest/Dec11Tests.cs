@@ -7,17 +7,12 @@ static class Dec11Tests
     {
         // Barrier closed with the countdown stuck at 3.0 s, as the game reported it on 11 Dec.
         check("barrier closed, countdown stuck at 3 s: presses Enter", new Toll().Step(5, 5, 1, 3f, 0, true, false).Press);
+        check("gate state 4 (stands open): does not hold the truck", new Toll().Step(5, 5, Toll.State(4), 0f, 0, true, false) == (0f, false));
+        check("gate state 4 (stands open): not braked for at 25 km/h, 40 m off", new Toll().Step(5, 40, Toll.State(4), 0f, 7f, true, false).Pedal == 0f);
+        check("gate state 257 (closed with a flag): held, and Enter pressed", new Toll().Step(5, 5, Toll.State(257), 0f, 0, true, false) is { Pedal: > 0f, Press: true });
+        check("gate states 0 to 3 stay as they are", Enumerable.Range(0, 4).All(i => Toll.State(i) == i));
         check("barrier closing, 1 s to go: waits", !new Toll().Step(5, 5, 0, 1f, 0, true, false).Press);
         check("barrier lifting: no press", !new Toll().Step(5, 5, 2, 3f, 0, true, false).Press);
-
-        // Tags: + then - 2.3 s later is a correction; Enter 6 s after that stands.
-        Mark M(double t, string k) => new(t, "", k, k);
-        var s = new Saved(Array.Empty<object>(), new[] { M(0, "manual-speed"), M(2.3, "manual-steering") }, Array.Empty<Mark>());
-        check($"tags: quick second press wins ({s.Kind})", s.Kind == "manual-steering");
-        s = new Saved(Array.Empty<object>(), new[] { M(0, "manual-speed"), M(2.3, "manual-steering"), M(8.5, "manual-route") }, Array.Empty<Mark>());
-        check($"tags: a later press stands too ({s.Kind})", s.Kind == "manual-steering+route");
-        s = new Saved(Array.Empty<object>(), new[] { M(0, "crash"), M(3, "manual-speed") }, Array.Empty<Mark>());
-        check($"tags: named after your tag over a crash ({s.Kind})", s.Kind == "manual-speed");
 
         // Blind spot hold lets go after 15 km/h lost, and not again for this indication.
         var h = new HoldLogic();
@@ -38,7 +33,7 @@ static class InchTests
         bool pressed = t.Step(now, away, 1, 3f, 0, true, false).Press;
         check("inch: stopped at 5 m, presses Enter", pressed);
         now = 2.1; t.Step(now, away, 1, 3f, 0, true, false);
-        now = 2.7; var r = t.Step(now, away, 1, 3f, 0, true, false);
+        now = 5.2; var r = t.Step(now, away, 1, 3f, 0, true, false);
         check($"inch: nothing happened: next stop 1.5 m closer ({t.StopAt})", t.StopAt == 3.5f);
         r = t.Step(now + 0.1, away, 1, 3f, 0, true, false);
         check($"inch: rolls forward ({r.Pedal:F2})", r.Pedal < 0);

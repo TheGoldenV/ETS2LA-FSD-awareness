@@ -2,6 +2,7 @@ using System.Numerics;
 using CrossTraffic;
 
 int failed = 0;
+string part = args.FirstOrDefault() ?? "";
 void Check(string name, bool ok) { if (!ok) failed++; Console.WriteLine($"{(ok ? "ok  " : "FAIL")} {name}"); }
 
 // You drive north (-Z). A crossroads is centred 50 m ahead. East is +X.
@@ -61,13 +62,15 @@ Check("car ahead going your way ignored", Junction.Oncoming(straight, 3, 20, 0, 
 var tracker = new Tracker();
 tracker.Update(7, P(0, 0), 0);
 Check("speed measured from movement", Vector3.Distance(tracker.Update(7, P(5, 0), 0.5).Velocity, P(10, 0)) < 0.1f);
+if (part is "" or "a")
+{
 More.Run(Check, straight, c => Route(c));
 AebTests.Run(Check);
 First.Run(Check);
 CalmTests.Run(Check);
 TollTests.Run(Check);
 LevelTests.Run(Check);
-RecorderTests.Run(Check);
+DiaryTests.Run(Check);
 RecoveryTests.Run(Check);
 LimitGuardTests.Run(Check);
 LaneKeepTests.Run(Check);
@@ -85,4 +88,8 @@ SteerGuardTests.Run(Check);
 WrongSideTests.Run(Check);
 WarnTests.Run(Check);
 RouteHoldTests.Run(Check);
+}
+if (part is "" or "b") Dec21Tests.Run(Check);
+if (part is "" or "c") SwingTests.Run(Check);
+if (part is "" or "d") ShoulderTests.Run(Check);
 return failed;

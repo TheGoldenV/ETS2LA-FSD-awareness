@@ -63,11 +63,11 @@ static class WrongSideTests
             for (double t = 0; t < 15; t += 0.1) if (w.Step(v with { Now = t }).Owns) return true;
             return w.Now != WrongSide.Phase.Idle;
         }
-        check("wrong side: stopped, over, facing a car: acts after 10 s", Fires(V(0)));
+        check("wrong side: stopped, over, facing a car: acts after 6 s", Fires(V(0)));
         var soon = new WrongSide();
         bool early = false;
-        for (double t = 0; t < 9.5; t += 0.1) early |= soon.Step(V(t)).Owns;
-        check("wrong side: not before 10 s", !early && soon.Status.Contains("pulling right in"));
+        for (double t = 0; t < 5.5; t += 0.1) early |= soon.Step(V(t)).Owns;
+        check("wrong side: not before 6 s", !early && soon.Status.Contains("pulling right in"));
         check("wrong side: not while moving", !Fires(V(0, speed: 3f)));
         check("wrong side: not in your own lane", !Fires(V(0, off: -0.5f)) && !Fires(V(0, off: null)));
         check("wrong side: not while you act, not with assists off", !Fires(V(0, you: true)) && !Fires(V(0, allowed: false)));

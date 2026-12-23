@@ -3,7 +3,12 @@ using System.Numerics;
 namespace CrossTraffic;
 
 /// <summary>Another vehicle or trailer. Axis points along its length.</summary>
-public readonly record struct Body(int Id, Vector3 Position, Vector3 Velocity, float TurnRate, float Length, Vector3 Axis);
+public readonly record struct Body(int Id, Vector3 Position, Vector3 Velocity, float TurnRate, float Length, Vector3 Axis)
+{
+    /// <summary>The way it is going or, standing, would go. The game's axis runs from the nose to the tail, so that is its opposite.</summary>
+    public Vector3 Going => new Vector2(Velocity.X, Velocity.Z).Length() > 2f ? Vector3.Normalize(Velocity)
+        : Axis == Vector3.Zero ? Vector3.Zero : -Vector3.Normalize(Axis);
+}
 
 /// <summary>Your front bumper, where you point, m/s, and how fast you are turning (right is positive).</summary>
 public readonly record struct Self(Vector3 Front, Vector3 Forward, float Speed, float TurnRate, float Climb = 0f);

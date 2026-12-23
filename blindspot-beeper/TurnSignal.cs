@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Reflection;
 
 using ETS2LA.Backend;
@@ -70,8 +71,22 @@ internal class TurnSignal
 
     private void Look(PlannedPathData planned, PlannedItem[] items, Unit truck, float speed, double now)
     {
-        if (items.Length == 0 || items[0].prefabPath != null) return;
+        if (items.Length == 0) return;
+        if (items[0].prefabPath is { } inside)
+        {
+            // In a roundabout: signal out of it, just before your exit. Pathfinding switches it off once you are out.
+            if (ReferenceEquals(items[0], done) || !Roundabout(inside)) return;
+            float left = items[0].GetLength() - planned.GetFactorForPoint(truck.Origin) * planned.TotalLength - truck.Front;
+            if (!ChangeMath.SignalOut(left, speed) || !PathfindingLink.Ready() || !PathfindingLink.Hold()) return;
+            int way2 = ExitSide(planned, items[0].GetLength());
+            Indicator.Press(channel, way2);
+            (junction, side, pressedAt) = (items[0], way2, now);
+            Rig.TurnSignal = way2;
+            Rig.Report($"Turn signal: {(way2 < 0 ? "left" : "right")}, leaving the roundabout in {left:F0} m");
+            return;
+        }
 
+        if (ExitCoach.Wants != 0) return;     // it still has to get you into that lane
         float lead = Math.Clamp(speed * 6f, 60f, 180f);
         float here = planned.GetFactorForPoint(truck.Origin) * planned.TotalLength, start = 0f;
         foreach (var item in items)
@@ -92,6 +107,15 @@ internal class TurnSignal
             }
             start += item.GetLength();
         }
+    }
+
+    // Leaving bends away from the island: right where traffic keeps right, left where it keeps left.
+    private static int ExitSide(PlannedPathData planned, float end)
+    {
+        Vector3? At(float d) { try { return planned.InterpolateDist(d, affectLaneChange: false)?.Position; } catch { return null; } }
+        if (At(end - 22f) is not { } a || At(end - 17f) is not { } b || At(end - 5f) is not { } c || At(end - 0.5f) is not { } e) return 1;
+        float turned = (b.X - a.X) * (e.Z - c.Z) - (b.Z - a.Z) * (e.X - c.X);   // above 0: to the right
+        return turned < -2f ? -1 : 1;
     }
 
     private static readonly Dictionary<object, bool> rounds = new();

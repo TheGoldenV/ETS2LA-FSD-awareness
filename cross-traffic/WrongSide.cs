@@ -28,7 +28,7 @@ public class WrongSide
 {
     public enum Phase { Idle, Backing, Pulling, Held }
     public const float Over = 2f;            // m left of your lane's middle that counts as the wrong side
-    public const double Standing = 10;       // s stopped before it acts
+    public const double Standing = 6;       // s stopped before it acts
     private const float Look = 5f;           // m ahead the steering aims
     private const float MaxBack = 10f, HalfWidth = 1.25f, RightLimit = 1.2f;
     private const float Rate = 1.5f;

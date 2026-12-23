@@ -22,6 +22,7 @@ internal sealed class JunctionChange
     private readonly ControlChannelDefinition pedal = new() { Id = "BlindSpotBeeper.JunctionChange", Timeout = 0.5f };
     private PathShift? shift;
     private bool braking;
+    private PlannedItem? refused;
 
     public bool Active => shift != null;
 
@@ -64,6 +65,16 @@ internal sealed class JunctionChange
             if (fresh == null || StartsInTarget(fresh, items[1]) != true) return;
             float a = fresh.Along(truck.Origin);
             float now = Math.Clamp(fresh.Fraction(truck.Origin, a) ?? 0f, 0f, 1f);
+            // 21 Dec 22:58:13: 36 m left at 99 km/h. It braked at 0.6 to fit the change in, from 99 to 44, and so did
+            // six more on 20 Dec at 120 to 166 km/h. Too late is too late: stay in the lane, the green line goes on from there.
+            if (ChangeMath.TooLate(room, speed, (1f - now) * fresh.Width))
+            {
+                PlanRepair.StayInLane(item);
+                if (!ReferenceEquals(refused, item))
+                    Rig.Report($"Junction change: too late, {room:F0} m left at {speed * 3.6f:F0} km/h: staying in this lane");
+                refused = item;
+                return;
+            }
             item.targetLaneIndex = 0; // ours from here: one move, no half-done change left under it
             shift = fresh;
             Rig.Report($"Junction change: Pathfinding's lane change needs {stretch:F0} m, {room:F0} m left before the junction; " +
@@ -105,7 +116,7 @@ internal sealed class JunctionChange
         float fits = left < 0.03f ? float.MaxValue : MathF.Max(MostSideways * room / (left * road.Width), 3f);
         if (speed > fits + 0.5f)
         {
-            Pedal.Brake(pedal, Math.Clamp(0.2f + (speed - fits) * 0.06f, 0.2f, 0.6f), data);
+            Pedal.Brake(pedal, Math.Clamp(0.05f + (speed - fits) * 0.03f, 0.05f, 0.25f), data);
             braking = true;
         }
         else if (braking)
